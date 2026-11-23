@@ -1,23 +1,27 @@
 //! Application state, background work plumbing and the window frame
 //! (header, navigation rail, dialogs, toasts).
 
+use super::bidi;
+use super::cleanup_view::{CleanupKey, CleanupState};
 use super::theme::{self, pal, pal_ctx, regular, semibold, Icon};
 use super::treemap_view::TreemapView;
 use super::widgets;
 use crate::analysis::{self, Bucket, CategoryStat, ExtStat, OwnerStat, SearchResult};
+use crate::cleanup::Suggestions;
 use crate::drives::{self, Drive};
+use crate::history::{self, Baseline};
 use crate::scan::{self, Method, Progress, ScanOptions};
 use crate::settings::Settings;
 use crate::snapshot::{Diff, SnapshotMeta};
 use crate::tree::{flags, NodeId, Tree, ROOT};
-use crate::util::{fmt_count, fmt_size, normalize_root, now_unix};
+use crate::util::{fmt_count, fmt_date, fmt_size, normalize_root, now_unix};
 use crate::{demo, sys};
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, Rect, RichText,
     Sense, Stroke, TextureHandle, Ui,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, RwLock};
@@ -48,7 +52,61 @@ pub enum Tab {
     Age,
     Search,
     Compare,
+    Cleanup,
     Settings,
+}
+
+/// How a scan differs from the scan of the same place before it (taken
+/// from the automatic snapshot of that earlier scan).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Since {
+    /// The snapshot of the earlier scan.
+    pub snapshot: PathBuf,
+    /// When the earlier scan was made, Unix seconds.
+    pub created: i64,
+    /// Growth in bytes (negative when it shrank).
+    pub size: i64,
+    pub files: i64,
+}
+
+impl Since {
+    /// "grew by 3.2 GB since 2026-11-17".
+    pub fn sentence(&self, utc_offset: i64) -> String {
+        let when = fmt_date(self.created, utc_offset);
+        let amount = fmt_size(self.size.unsigned_abs());
+        match self.size {
+            d if d > 0 => format!("grew by {amount} since {when}"),
+            d if d < 0 => format!("shrank by {amount} since {when}"),
+            _ => format!("same size as on {when}"),
+        }
+    }
+}
+
+/// What a file dropped on the window is good for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    /// A folder or drive: scan it.
+    Scan(String),
+    /// A snapshot file: open it on the Compare page.
+    Snapshot(PathBuf),
+    /// Anything else.
+    Other,
+}
+
+impl Dropped {
+    pub fn classify(path: &Path, is_dir: bool) -> Dropped {
+        if is_dir {
+            return Dropped::Scan(path.to_string_lossy().into_owned());
+        }
+        let is_snapshot = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(crate::snapshot::EXTENSION));
+        if is_snapshot {
+            Dropped::Snapshot(path.to_path_buf())
+        } else {
+            Dropped::Other
+        }
+    }
 }
 
 /// What is known about one finished scan (one scan root).
@@ -63,6 +121,8 @@ pub struct ScanInfo {
     pub dirs: u64,
     pub size: u64,
     pub alloc: u64,
+    /// The change since the scan before, once it is known.
+    pub since: Option<Since>,
 }
 
 /// A scan that is still running.
@@ -136,6 +196,18 @@ pub enum Msg {
     SnapshotOpened(Result<(PathBuf, SnapshotMeta), String>),
     Diff(u64, Result<Arc<Diff>, String>),
     Exported(Result<(PathBuf, u64), String>),
+    /// The automatic snapshot of a finished scan was written.
+    AutoSnapshot {
+        path: String,
+        result: Result<Option<Baseline>, String>,
+    },
+    Cleanup(CleanupKey, Arc<Suggestions>),
+    /// A batch from the Cleanup page went to the Recycle Bin (or did not).
+    BatchDeleted {
+        done: Vec<(NodeId, String)>,
+        failed: Vec<(NodeId, String, String)>,
+    },
+    RecycleBin(Option<(u64, u64)>),
 }
 
 /// A pending "really delete?" question.
@@ -206,6 +278,9 @@ pub struct App {
 
     // Compare
     pub(super) compare: super::compare_view::CompareState,
+
+    // Cleanup
+    pub(super) cleanup: CleanupState,
 
     pub(super) confirm: Option<Confirm>,
     pub(super) about_open: bool,
@@ -337,6 +412,7 @@ impl App {
             search: Default::default(),
             focus_search: false,
             compare: Default::default(),
+            cleanup: Default::default(),
             confirm: None,
             about_open: false,
             toasts: Vec::new(),
@@ -369,6 +445,8 @@ impl App {
 
     fn load_demo(&mut self) {
         let t = demo::tree(self.now, false);
+        let before = demo::tree(self.now, true);
+        let before_c = before.roots().first().map(|&r| *before.node(r));
         self.drives = demo::drives();
         self.scans = t
             .roots()
@@ -386,6 +464,14 @@ impl App {
                     dirs: n.dirs as u64,
                     size: n.size,
                     alloc: n.alloc,
+                    since: before_c.filter(|_| i == 0).map(|old| Since {
+                        snapshot: PathBuf::from(
+                            "C:\\Users\\Alex\\AppData\\Local\\SpaceForge\\snapshots\\scan-last-month.sfsnap",
+                        ),
+                        created: self.now - 31 * 86_400 - 9000,
+                        size: n.size as i64 - old.size as i64,
+                        files: n.files as i64 - old.files as i64,
+                    }),
                 }
             })
             .collect();
@@ -436,6 +522,25 @@ impl App {
                 self.search.demo_fill();
             }
             "compare" => self.tab = Tab::Compare,
+            "names" => {
+                // Kurdish and Arabic names, in the tree and in the treemap below it.
+                self.tab = Tab::Tree;
+                if let Some(docs) = find("C:\\Users\\Alex\\Documents") {
+                    self.scope = docs;
+                    let folder = tree
+                        .children(docs)
+                        .find(|&c| bidi::needs_native(tree.name(c)));
+                    if let Some(folder) = folder {
+                        self.expanded.insert(folder);
+                        self.selected = Some(folder);
+                    }
+                }
+            }
+            "cleanup" => self.tab = Tab::Cleanup,
+            "cleanup-confirm" => {
+                self.tab = Tab::Cleanup;
+                self.cleanup.demo_pick = true;
+            }
             "settings" => self.tab = Tab::Settings,
             "about" => self.about_open = true,
             "delete" => {
@@ -529,6 +634,7 @@ impl App {
                     dirs: n.dirs as u64,
                     size: n.size,
                     alloc: n.alloc,
+                    since: None,
                 };
                 let reset = integrate(&shared, out.tree, &info.path);
                 (info, reset)
@@ -670,6 +776,7 @@ impl App {
         self.tree_rows_dirty = true;
         self.report = None;
         self.search.result = None;
+        self.cleanup.forget();
         let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
         let roots = t.roots();
         if roots.len() == 1 {
@@ -702,10 +809,12 @@ impl App {
                                 ),
                                 false,
                             );
+                            let scanned = info.path.clone();
                             self.scans.push(info);
                             if reset {
                                 self.reset_view_state();
                             }
+                            self.record_history(ctx, &scanned);
                             self.tree_rows_dirty = true;
                             self.drives = drives::list();
                             if self.tab == Tab::Drives && self.jobs.is_empty() {
@@ -786,7 +895,84 @@ impl App {
                     self.start_scan(ctx, &p.to_string_lossy());
                 }
                 Msg::PickedFolder(None) => {}
-                Msg::Snapshots(list) => self.compare.snapshots = list,
+                Msg::Snapshots(list) => self.compare.set_snapshots(list),
+                Msg::AutoSnapshot { path, result } => match result {
+                    Ok(base) => {
+                        let offset = self.utc_offset;
+                        let mut said = None;
+                        if let (Some(base), Some(info)) = (
+                            base,
+                            self.scans
+                                .iter_mut()
+                                .find(|s| s.path.eq_ignore_ascii_case(&path)),
+                        ) {
+                            let since = Since {
+                                snapshot: base.path,
+                                created: base.meta.created,
+                                size: info.size as i64 - base.meta.size as i64,
+                                files: info.files as i64 - base.meta.files as i64,
+                            };
+                            said = Some(format!("{path} {}.", since.sentence(offset)));
+                            info.since = Some(since);
+                        }
+                        if let Some(text) = said {
+                            self.toast(text, false);
+                        }
+                        self.reload_snapshots(ctx);
+                    }
+                    Err(e) => self.toast(
+                        format!("This scan could not be kept for a later comparison: {e}"),
+                        true,
+                    ),
+                },
+                Msg::Cleanup(key, result) => self.cleanup.receive(key, result),
+                Msg::RecycleBin(usage) => self.cleanup.bin = usage,
+                Msg::BatchDeleted { done, failed } => {
+                    let mut t = self.tree.write().unwrap_or_else(|e| e.into_inner());
+                    let (mut freed, mut count) = (0u64, 0u64);
+                    for (id, path) in &done {
+                        if t.is_live(*id) && t.path(*id) == *path {
+                            freed += t.node(*id).alloc;
+                            count += 1;
+                            t.remove(*id);
+                        }
+                    }
+                    drop(t);
+                    for (id, _) in &done {
+                        self.cleanup.checked.remove(id);
+                        if self.selected == Some(*id) {
+                            self.selected = None;
+                        }
+                    }
+                    self.cleanup.busy = false;
+                    self.cleanup.bin_asked = None;
+                    self.tree_rows_dirty = true;
+                    self.drives = drives::list();
+                    if count > 0 {
+                        self.toast(
+                            format!(
+                                "Moved {} {} to the Recycle Bin ({} freed once it is emptied).",
+                                fmt_count(count),
+                                if count == 1 { "item" } else { "items" },
+                                fmt_size(freed)
+                            ),
+                            false,
+                        );
+                    }
+                    if let Some((_, path, error)) = failed.first() {
+                        let more = match failed.len() - 1 {
+                            0 => String::new(),
+                            n => format!(" The same goes for {n} more."),
+                        };
+                        self.toast(
+                            format!(
+                                "{path} could not be moved: {error}{more} \
+                                 Press F5 to see what is left."
+                            ),
+                            true,
+                        );
+                    }
+                }
                 Msg::SnapshotSaved(result) => match result {
                     Ok(p) => {
                         self.toast(
@@ -993,6 +1179,105 @@ impl App {
         });
     }
 
+    /// Keeps the finished scan of `path` as an automatic snapshot and learns
+    /// from the one before it how much the place grew.
+    fn record_history(&mut self, ctx: &egui::Context, path: &str) {
+        if self.demo || !self.settings.auto_snapshots {
+            return;
+        }
+        let (tx, c, shared, dir, path) = (
+            self.tx.clone(),
+            ctx.clone(),
+            self.tree.clone(),
+            self.snapshot_dir(),
+            path.to_string(),
+        );
+        let now = now_unix();
+        std::thread::spawn(move || {
+            let t = shared.read().unwrap_or_else(|e| e.into_inner());
+            let Some(root) = t
+                .roots()
+                .into_iter()
+                .find(|&r| t.name(r).eq_ignore_ascii_case(&path))
+            else {
+                return;
+            };
+            let result = history::record(&t, root, &dir, now);
+            drop(t);
+            let _ = tx.send(Msg::AutoSnapshot { path, result });
+            c.request_repaint();
+        });
+    }
+
+    /// Folders dropped on the window are scanned; snapshot files are opened.
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let files: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if files.is_empty() {
+            return;
+        }
+        if self.demo {
+            self.toast("Demo mode shows an invented scan; nothing is read.", false);
+            return;
+        }
+        let (mut scans, mut other) = (0, 0);
+        for path in files {
+            match Dropped::classify(&path, path.is_dir()) {
+                Dropped::Scan(p) => {
+                    self.start_scan(ctx, &p);
+                    scans += 1;
+                }
+                Dropped::Snapshot(p) => {
+                    let result = crate::snapshot::read_meta(&p).map(|m| (p, m));
+                    let _ = self.tx.send(Msg::SnapshotOpened(result));
+                    self.tab = Tab::Compare;
+                }
+                Dropped::Other => other += 1,
+            }
+        }
+        if scans > 0 && self.tab == Tab::Compare {
+            self.tab = Tab::Drives;
+        }
+        if other > 0 && scans == 0 {
+            self.toast(
+                "Drop a folder or a drive to scan it, or a snapshot file to compare with.",
+                false,
+            );
+        }
+    }
+
+    /// While something is dragged over the window: say what dropping does.
+    fn drop_hint(&mut self, ctx: &egui::Context) {
+        if self.shot.is_some() || ctx.input(|i| i.raw.hovered_files.is_empty()) {
+            return;
+        }
+        let p = pal_ctx(ctx);
+        let screen = ctx.screen_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drop-hint"),
+        ));
+        painter.rect_filled(screen, 0, p.bg.gamma_multiply(0.86));
+        painter.rect_stroke(
+            screen.shrink(18.0),
+            CornerRadius::same(16),
+            Stroke::new(2.0_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            screen.center(),
+            Align2::CENTER_CENTER,
+            "Drop a folder or a drive to scan it",
+            semibold(22.0),
+            p.text,
+        );
+    }
+
     // ----------------------------------------------------------------------------------
     // Menus shared by all views
     // ----------------------------------------------------------------------------------
@@ -1007,11 +1292,7 @@ impl App {
         let n = tree.node(id);
         let is_dir = n.is_dir();
         ui.set_min_width(230.0);
-        ui.label(
-            RichText::new(tree.name(id))
-                .font(semibold(13.0))
-                .color(p.muted),
-        );
+        widgets::path_label(ui, tree.name(id), 13.0, true, p.muted);
         ui.separator();
         let mut push = |a: Action, ui: &mut Ui| {
             self.actions.push(a);
@@ -1106,6 +1387,30 @@ impl App {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let crumb = |ui: &mut Ui, text: String, active: bool| -> bool {
+                    if bidi::needs_native(&text) {
+                        // Drawn by Windows: joined letters, right-to-left order.
+                        if let Some(size) = bidi::measure(ui, &text, 13.5, active) {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(size.x + 16.0, 26.0), Sense::click());
+                            if active {
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(7), p.selected);
+                            } else if resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(7), p.hover);
+                            }
+                            bidi::paint(
+                                ui,
+                                rect.shrink2(vec2(8.0, 0.0)),
+                                &text,
+                                13.5,
+                                active,
+                                if active { p.text } else { p.muted },
+                                false,
+                            );
+                            return resp.clicked();
+                        }
+                    }
                     let rt = if active {
                         RichText::new(text).font(semibold(13.5)).color(p.text)
                     } else {
@@ -1191,6 +1496,7 @@ impl App {
                 (Key::Num6, 5),
                 (Key::Num7, 6),
                 (Key::Num8, 7),
+                (Key::Num9, 8),
             ] {
                 if i.modifiers.command && i.key_pressed(k) {
                     tab = Some(n);
@@ -1217,6 +1523,7 @@ impl App {
                 Tab::Age,
                 Tab::Search,
                 Tab::Compare,
+                Tab::Cleanup,
             ][n];
         }
         if find {
@@ -1237,6 +1544,8 @@ impl App {
         if escape {
             if self.confirm.is_some() {
                 self.confirm = None;
+            } else if self.cleanup.confirm.is_some() {
+                self.cleanup.confirm = None;
             } else if self.about_open {
                 self.about_open = false;
             } else if self.map_highlight.is_some() {
@@ -1245,7 +1554,7 @@ impl App {
                 self.selected = None;
             }
         }
-        if typing || self.confirm.is_some() || self.about_open {
+        if typing || self.confirm.is_some() || self.cleanup.confirm.is_some() || self.about_open {
             return;
         }
         if let Some(id) = self.selected {
@@ -1309,6 +1618,8 @@ impl App {
             return;
         }
         let busy = self.report_pending.is_some()
+            || self.cleanup.pending.is_some()
+            || (self.tab == Tab::Cleanup && self.cleanup.result.is_none())
             || !self.jobs.is_empty()
             || self.search.pending()
             || self.compare.pending();
@@ -1484,7 +1795,7 @@ impl App {
                 );
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let snapshots = self.compare.snapshots.len();
-                let items: [(Tab, Icon, &str, Option<usize>); 9] = [
+                let items: [(Tab, Icon, &str, Option<usize>); 10] = [
                     (Tab::Drives, Icon::DRIVE, "Drives", Some(self.drives.len())),
                     (Tab::Tree, Icon::TREE, "Folders", None),
                     (Tab::Treemap, Icon::TREEMAP, "Treemap", None),
@@ -1493,6 +1804,7 @@ impl App {
                     (Tab::Age, Icon::CLOCK, "Age and size", None),
                     (Tab::Search, Icon::FILTER, "Search", None),
                     (Tab::Compare, Icon::COMPARE, "Compare", Some(snapshots)),
+                    (Tab::Cleanup, Icon::BROOM, "Cleanup", None),
                     (Tab::Settings, Icon::SETTINGS, "Settings", None),
                 ];
                 for (tab, icon, label, count) in items {
@@ -1579,12 +1891,7 @@ impl App {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Spinner::new().size(13.0).color(p.accent));
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&job.path).font(semibold(12.5)),
-                                        )
-                                        .truncate(),
-                                    );
+                                    widgets::path_label(ui, &job.path, 12.5, true, p.text);
                                 });
                                 let files = job.progress.files.load(Ordering::Relaxed);
                                 let bytes = job.progress.bytes.load(Ordering::Relaxed);
@@ -1650,10 +1957,7 @@ impl App {
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(
-                            egui::Label::new(RichText::new(&confirm.path).font(semibold(14.0)))
-                                .wrap(),
-                        );
+                        widgets::path_label_wrapped(ui, &confirm.path, 14.0, true, p.text);
                         let mut line = fmt_size(confirm.size);
                         if confirm.is_dir {
                             line.push_str(&format!(
@@ -1804,7 +2108,12 @@ impl App {
                                 ui.horizontal(|ui| {
                                     let icon = if t.error { Icon::ERROR } else { Icon::DONE };
                                     ui.label(RichText::new(icon.glyph()).color(color));
-                                    ui.add(egui::Label::new(t.text.as_str()).wrap());
+                                    if bidi::needs_native(&t.text) {
+                                        widgets::path_label(ui, &t.text, 14.0, false, p.text)
+                                            .on_hover_text(t.text.as_str());
+                                    } else {
+                                        ui.add(egui::Label::new(t.text.as_str()).wrap());
+                                    }
                                 });
                             });
                     }
@@ -1863,6 +2172,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages(ctx);
         self.handle_keys(ctx);
+        self.handle_drops(ctx);
         self.handle_screenshot(ctx);
 
         self.header(ctx);
@@ -1911,13 +2221,16 @@ impl eframe::App for App {
                     Tab::Age => self.age_ui(ui, tree),
                     Tab::Search => self.search_ui(ui, tree),
                     Tab::Compare => self.compare_ui(ui, tree),
+                    Tab::Cleanup => self.cleanup_ui(ui, tree),
                     Tab::Settings => self.settings_ui(ui),
                 }
             });
 
         self.apply_actions(ctx);
         self.confirm_dialog(ctx);
+        self.batch_dialog(ctx);
         self.about_dialog(ctx);
+        self.drop_hint(ctx);
         self.toasts_ui(ctx);
     }
 
@@ -1942,5 +2255,48 @@ impl eframe::App for App {
         for j in &self.jobs {
             j.progress.cancel.store(true, Ordering::SeqCst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_change_since_last_time_reads_naturally() {
+        let mut since = Since {
+            snapshot: PathBuf::from("x.sfsnap"),
+            created: 1_800_000_000,
+            size: 3 << 30,
+            files: 12,
+        };
+        assert_eq!(since.sentence(0), "grew by 3.0 GB since 2027-01-15");
+        since.size = -(512 << 20);
+        assert_eq!(since.sentence(0), "shrank by 512 MB since 2027-01-15");
+        since.size = 0;
+        assert_eq!(since.sentence(0), "same size as on 2027-01-15");
+    }
+
+    #[test]
+    fn dropped_things_are_told_apart() {
+        let folder = Path::new("D:\\Projects");
+        assert_eq!(
+            Dropped::classify(folder, true),
+            Dropped::Scan("D:\\Projects".into())
+        );
+        let snap = Path::new("D:\\Backups\\March.SFSNAP");
+        assert_eq!(
+            Dropped::classify(snap, false),
+            Dropped::Snapshot(snap.to_path_buf())
+        );
+        assert_eq!(
+            Dropped::classify(Path::new("D:\\holiday.jpg"), false),
+            Dropped::Other
+        );
+        // A folder is scanned whatever it is called.
+        assert_eq!(
+            Dropped::classify(Path::new("D:\\odd.sfsnap"), true),
+            Dropped::Scan("D:\\odd.sfsnap".into())
+        );
     }
 }

@@ -287,7 +287,7 @@ fn type_word(n: &Node) -> &'static str {
 /// Appends one text field in RFC 4180 form. A field that a spreadsheet would
 /// take for a formula (it starts with `=`, `+`, `-`, `@`, a tab or a carriage
 /// return) gets a leading apostrophe.
-fn csv_text(line: &mut String, s: &str) {
+pub(crate) fn csv_text(line: &mut String, s: &str) {
     let risky = matches!(
         s.as_bytes().first(),
         Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')

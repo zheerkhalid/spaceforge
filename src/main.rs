@@ -11,7 +11,7 @@ const USAGE_HEAD: &str = "SpaceForge
   SpaceForge.exe --demo            show an invented scan; nothing on this PC is read or changed
   SpaceForge.exe --screenshot <png>
         [--view drives|tree|treemap|types|largest|largest-folders|age|search|compare|
-                settings|about|delete] [--light]
+                cleanup|cleanup-confirm|names|settings|about|delete] [--light]
                                    render the window to a PNG and exit (use with --demo)
   SpaceForge.exe --selftest [--recycle]
                                    generate a temp folder tree, scan it, check sizes, hard

@@ -174,6 +174,30 @@ fn stored_sizes(n: &Node) -> (u64, u64) {
 /// The file is written next to `path` under a temporary name and renamed
 /// when complete, so a failed save never damages an existing snapshot.
 pub fn save(tree: &Tree, path: &Path, label: &str, created: i64) -> Result<SnapshotMeta, String> {
+    save_filtered(tree, None, path, label, created)
+}
+
+/// Like [`save`] for one scan root only: the other scans in the tree are left out.
+pub fn save_root(
+    tree: &Tree,
+    root: NodeId,
+    path: &Path,
+    label: &str,
+    created: i64,
+) -> Result<SnapshotMeta, String> {
+    if !tree.is_live(root) || tree.node(root).parent != ROOT {
+        return Err("That scan is no longer in the view.".into());
+    }
+    save_filtered(tree, Some(root), path, label, created)
+}
+
+fn save_filtered(
+    tree: &Tree,
+    only: Option<NodeId>,
+    path: &Path,
+    label: &str,
+    created: i64,
+) -> Result<SnapshotMeta, String> {
     let nodes = tree.nodes();
     // New, gap-free index of every live node (parents keep a smaller index).
     let mut remap = vec![NONE; nodes.len()];
@@ -190,6 +214,9 @@ pub fn save(tree: &Tree, path: &Path, label: &str, created: i64) -> Result<Snaps
         if n.is_dead() || remap.get(n.parent as usize).copied().unwrap_or(NONE) == NONE {
             continue;
         }
+        if n.parent == ROOT && only.is_some_and(|r| r as usize != i) {
+            continue;
+        }
         count += 1;
         remap[i] = count as u32;
         let (size, alloc) = stored_sizes(n);
@@ -201,7 +228,12 @@ pub fn save(tree: &Tree, path: &Path, label: &str, created: i64) -> Result<Snaps
         meta.size = meta.size.saturating_add(size);
         meta.alloc = meta.alloc.saturating_add(alloc);
     }
-    meta.roots = tree.roots().iter().map(|&r| tree.path(r)).collect();
+    meta.roots = tree
+        .roots()
+        .iter()
+        .filter(|&&r| only.is_none_or(|o| o == r))
+        .map(|&r| tree.path(r))
+        .collect();
     let header = encode_header(&meta, count);
     if header.len() > MAX_HEADER {
         return Err("There are too many scan roots to save in one snapshot.".into());
@@ -808,21 +840,70 @@ fn sort_diff_children(nodes: &mut [DiffNode], index: usize) {
 /// A file and a folder of the same name are different things: one was
 /// removed and the other added.
 pub fn compare(old: &Tree, new: &Tree) -> Diff {
+    let pairs = pair_children(old, ROOT, new, ROOT);
+    compare_pairs(old, new, pairs, *old.node(ROOT), *new.node(ROOT))
+}
+
+/// Compares only the scan roots that both sides contain.
+///
+/// This is the right question when a snapshot is held against the scan in
+/// the window: a drive that is in one of them only was not scanned that
+/// time, which is not the same as having appeared or gone away. Fails when
+/// the two have no scan root in common.
+pub fn compare_common(old: &Tree, new: &Tree) -> Result<Diff, String> {
+    let pairs: Vec<(NodeId, NodeId)> = pair_children(old, ROOT, new, ROOT)
+        .into_iter()
+        .filter(|&(o, n)| o != NONE && n != NONE)
+        .collect();
+    if pairs.is_empty() {
+        let list = |t: &Tree| {
+            let v: Vec<String> = t.roots().iter().map(|&r| t.path(r)).collect();
+            if v.is_empty() {
+                "nothing".to_string()
+            } else {
+                v.join(", ")
+            }
+        };
+        return Err(format!(
+            "Nothing to compare: the snapshot holds {} and the current scan holds {}. Scan the same drive or folder again first.",
+            list(old),
+            list(new)
+        ));
+    }
+    // Totals of the virtual root: the shared roots only.
+    let sum = |t: &Tree, pick: fn(&(NodeId, NodeId)) -> NodeId| {
+        let mut total = *t.node(ROOT);
+        (total.size, total.alloc, total.files, total.dirs) = (0, 0, 0, 0);
+        for pair in &pairs {
+            let n = t.node(pick(pair));
+            total.size += n.size;
+            total.alloc += n.alloc;
+            total.files += n.files;
+            total.dirs += n.dirs;
+        }
+        total
+    };
+    let (a, b) = (sum(old, |p| p.0), sum(new, |p| p.1));
+    Ok(compare_pairs(old, new, pairs, a, b))
+}
+
+fn compare_pairs(
+    old: &Tree,
+    new: &Tree,
+    pairs: Vec<(NodeId, NodeId)>,
+    old_total: Node,
+    new_total: Node,
+) -> Diff {
     struct Frame {
         index: usize,
         pairs: Vec<(NodeId, NodeId)>,
         pos: usize,
     }
-    let mut nodes = vec![DiffNode::new(
-        "",
-        Some(old.node(ROOT)),
-        Some(new.node(ROOT)),
-        0,
-    )];
+    let mut nodes = vec![DiffNode::new("", Some(&old_total), Some(&new_total), 0)];
     nodes[0].is_dir = true;
     let mut stack = vec![Frame {
         index: 0,
-        pairs: pair_children(old, ROOT, new, ROOT),
+        pairs,
         pos: 0,
     }];
     while let Some(frame) = stack.last_mut() {
@@ -953,6 +1034,66 @@ mod tests {
         t.aggregate();
         t.remove(gone);
         t
+    }
+
+    #[test]
+    fn one_root_can_be_saved_on_its_own() {
+        let dir = TempDir::new("one-root");
+        let t = sample();
+        let roots = t.roots();
+        let d = roots
+            .iter()
+            .copied()
+            .find(|&r| t.path(r) == "D:\\Projects")
+            .unwrap();
+        let path = dir.file("d.sfsnap");
+        let meta = save_root(&t, d, &path, "auto", 42).unwrap();
+        assert_eq!(meta.roots, vec!["D:\\Projects".to_string()]);
+        assert_eq!((meta.files, meta.size), (2, 3));
+        let (read, loaded) = load(&path).unwrap();
+        assert_eq!(read, meta);
+        assert_eq!(loaded.roots().len(), 1);
+        assert_eq!(loaded.node(ROOT).size, t.node(d).size);
+        // Held against the full scan, only that root is compared: no changes.
+        let diff = compare_common(&loaded, &t).unwrap();
+        assert!(diff.is_unchanged());
+        assert_eq!(diff.nodes[0].old_size, 3);
+        assert_eq!(diff.nodes[0].new_size, 3);
+        // The plain comparison calls the other drive "added".
+        let plain = compare(&loaded, &t);
+        assert!(plain.nodes.iter().any(|n| n.change == Change::Added));
+        // Not a scan root: refused.
+        let inner = t.children(d).next().unwrap();
+        assert!(save_root(&t, inner, &dir.file("x.sfsnap"), "", 1).is_err());
+    }
+
+    #[test]
+    fn common_roots_only_and_nothing_in_common() {
+        let old = sample();
+        let mut new = Tree::new();
+        let c = new.add_root("c:\\", 0);
+        new.add(c, "fresh.bin", 0, 10, 4096, 5);
+        let e = new.add_root("E:\\", 0);
+        new.add(e, "elsewhere.bin", 0, 1 << 30, 1 << 30, 5);
+        new.aggregate();
+        let diff = compare_common(&old, &new).unwrap();
+        // D:\Projects (old only) and E:\ (new only) are not part of it.
+        let tops: Vec<&str> = diff.nodes[0]
+            .children
+            .iter()
+            .map(|&i| diff.nodes[i as usize].name.as_str())
+            .collect();
+        assert_eq!(tops.len(), 1);
+        assert!(tops[0].eq_ignore_ascii_case("C:\\"));
+        assert_eq!(diff.nodes[0].new_size, 10);
+        assert_eq!(diff.nodes[0].old_size, old.node(old.roots()[0]).size);
+        assert!(!diff.nodes.iter().any(|n| n.name == "elsewhere.bin"));
+
+        let mut other = Tree::new();
+        other.add_root("Z:\\", 0);
+        other.aggregate();
+        let e = compare_common(&old, &other).unwrap_err();
+        assert!(e.contains("Z:\\") && e.contains("D:\\Projects"), "{e}");
     }
 
     /// Everything that must survive a round trip, in a comparable form.

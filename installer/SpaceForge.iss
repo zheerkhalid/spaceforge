@@ -2,7 +2,14 @@
 ; no administrator rights are needed to install or to run.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
+#endif
+; scripts\package.ps1 passes these two when the build output is not in .\target.
+#ifndef ExeFile
+  #define ExeFile "..\target\release\SpaceForge.exe"
+#endif
+#ifndef IconFile
+  #define IconFile "..\target\spaceforge.ico"
 #endif
 
 [Setup]
@@ -22,7 +29,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
 OutputBaseFilename=SpaceForge-Setup
-SetupIconFile=..\target\spaceforge.ico
+SetupIconFile={#IconFile}
 UninstallDisplayIcon={app}\SpaceForge.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -39,7 +46,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "foldermenu"; Description: "Add ""Analyze with SpaceForge"" to the right-click menu of folders and drives"; GroupDescription: "Explorer:"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\SpaceForge.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ExeFile}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]

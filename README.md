@@ -7,13 +7,13 @@
 ### See what is filling your drive.
 
 A fast disk space analyzer for Windows, written in **Rust**.
-Scan a drive or folder and explore it as a sortable tree, a treemap, by file type, by size and by age, then clean up without rescanning.
+Scan a drive or folder and explore it as a sortable tree, a treemap, by file type, by size and by age, see what grew since last time, then clean up without rescanning.
 
 <p>
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-8B5CF6?style=for-the-badge" />
-  <img alt="Views" src="https://img.shields.io/badge/views-8-2F7BF6?style=for-the-badge" />
+  <img alt="Views" src="https://img.shields.io/badge/views-9-2F7BF6?style=for-the-badge" />
 </p>
 
 <p>
@@ -21,7 +21,8 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
   <img alt="Treemap" src="https://img.shields.io/badge/treemap-zoomable-2F7BF6?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-116%20passing-10C98F?style=flat-square" />
+  <img alt="Right-to-left names" src="https://img.shields.io/badge/Kurdish%20%C2%B7%20Arabic%20names-drawn%20correctly-2F7BF6?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-142%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -29,6 +30,7 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 [**Screenshots**](#%EF%B8%8F-screenshots) ·
 [**Download**](#-download) ·
 [**Build**](#%EF%B8%8F-build-from-source) ·
+[**Changelog**](CHANGELOG.md) ·
 [**Developer**](#-developer)
 
 <img src="docs/screenshots/treemap.png" alt="SpaceForge treemap" width="900" />
@@ -38,7 +40,9 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 ---
 
 > [!NOTE]
-> **First release.** The fast NTFS scan (reading the file table as administrator) has been tested against synthetic NTFS images only, not yet on a real drive. If its result looks implausible, SpaceForge falls back to the normal folder walk automatically. The folder walk has been run on real drives with millions of files.
+> **New in 1.1.0:** a Cleanup page, "what grew since last time" after every scan, drag and drop, and Kurdish and Arabic names drawn correctly. See the [changelog](CHANGELOG.md).
+>
+> The fast NTFS scan (reading the file table as administrator) has been tested against synthetic NTFS images only, not yet on a real drive. If its result looks implausible, SpaceForge falls back to the normal folder walk automatically. The folder walk has been run on real drives with millions of files.
 
 ## ✨ Features
 
@@ -78,9 +82,10 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 </td>
 <td valign="top">
 
-### 🧹 Act on what you find
-- Open, show in Explorer, copy path, properties
-- Delete to the Recycle Bin or permanently, with a confirmation
+### 🧹 Clean up
+- **Cleanup page:** temporary files, caches, crash dumps, old downloads, large and old files
+- Suggestions only: nothing is ticked for you, and what you tick goes to the Recycle Bin after you confirm
+- Open, show in Explorer, copy path, properties, delete with a confirmation
 - Totals update straight away, without a rescan
 - Refresh a single folder
 
@@ -89,8 +94,9 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 <tr>
 <td valign="top">
 
-### 🔁 Snapshots
-- Save a scan as a snapshot
+### 🔁 What grew
+- Every scan is remembered: scan again later and see **what grew since last time**
+- Save a scan as a snapshot of your own
 - **Compare two snapshots** to see what grew and what shrank
 - Export to CSV, HTML or JSON
 
@@ -99,9 +105,10 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 
 ### ⌨️ Extras
 - Command line: `SpaceForge.exe --scan <path> --export out.csv`
+- Drop a folder on the window to scan it
 - Optional **Analyze with SpaceForge** entry in the Explorer folder menu
-- Drive overview cards
-- Dark and light themes
+- Kurdish, Arabic, Persian and Hebrew names drawn joined up and right to left
+- Drive overview cards, dark and light themes
 
 </td>
 </tr>
@@ -123,8 +130,16 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 <td width="50%" align="center"><b>Compare snapshots</b><br><img src="docs/screenshots/compare.png" alt="Compare snapshots" /></td>
 </tr>
 <tr>
+<td width="50%" align="center"><b>Cleanup</b><br><img src="docs/screenshots/cleanup.png" alt="Cleanup suggestions" /></td>
+<td width="50%" align="center"><b>Nothing goes without a yes</b><br><img src="docs/screenshots/cleanup-confirm.png" alt="Cleanup confirmation" /></td>
+</tr>
+<tr>
+<td width="50%" align="center"><b>Kurdish and Arabic names</b><br><img src="docs/screenshots/names.png" alt="Kurdish and Arabic file names" /></td>
 <td width="50%" align="center"><b>Search</b><br><img src="docs/screenshots/search.png" alt="Search" /></td>
+</tr>
+<tr>
 <td width="50%" align="center"><b>Light theme</b><br><img src="docs/screenshots/light-treemap.png" alt="Light theme" /></td>
+<td width="50%" align="center"><b>Folders, light theme</b><br><img src="docs/screenshots/light-tree.png" alt="Folders in the light theme" /></td>
 </tr>
 </table>
 
@@ -146,6 +161,12 @@ Good to know: a very large drive needs memory in proportion (about 680 MB for 8.
 
 Deleting from SpaceForge asks first and uses the Recycle Bin by default. Folders it could not read are listed, so you know what the totals leave out.
 
+The Cleanup page only looks in the places Windows and programs use for throwaway data (the temporary folders, cache folders below `AppData`, crash dump folders) and at your Downloads folder; a folder that merely happens to be called "Temp" or "Cache" among your documents is left alone. Files that a running program still holds open stay where they are.
+
+To show what grew since last time, SpaceForge keeps the last two scans of each drive or folder as automatic snapshots in `%LOCALAPPDATA%\SpaceForge\snapshots`. Turn this off under Settings, **Remember each scan**.
+
+Right-to-left names are drawn correctly everywhere they are shown; typing them into the search box works, but the box itself still shows the letters unjoined while you type.
+
 ## 🏗️ Build from source
 
 Requires Rust (stable, MSVC toolchain) on Windows.
@@ -162,6 +183,7 @@ cargo test
 |---|---|
 | `SpaceForge.exe --demo` | An invented drive |
 | `SpaceForge.exe --scan <path> --export out.csv` | Scan and export without the window |
+| `SpaceForge.exe --scan <path> --cleanup list.csv` | Write the cleanup suggestions to a file (deletes nothing) |
 | `SpaceForge.exe --selftest` | Scan a generated temp tree and check the totals |
 
 ```
@@ -171,6 +193,8 @@ src/
   treemap.rs   treemap layout
   analysis.rs  file types, largest, age and size
   snapshot.rs  save and compare scans
+  history.rs   automatic snapshots: what grew since last time
+  cleanup.rs   cleanup suggestions (lists only, never deletes)
   export.rs    CSV, HTML, JSON
   ui/          the egui interface
 ```

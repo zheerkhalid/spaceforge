@@ -1,5 +1,6 @@
 //! Small reusable pieces of UI.
 
+use super::bidi;
 use super::theme::{pal, regular, semibold, Icon};
 use eframe::egui::{
     self, pos2, text::LayoutJob, text::TextWrapping, vec2, Align2, Color32, CornerRadius, FontId,
@@ -320,8 +321,20 @@ pub fn elided(
     ui.fonts(|f| f.layout_job(job))
 }
 
+/// Whether `font` is the semibold face (right-to-left text is drawn by
+/// Windows, which needs to be told the weight).
+fn is_bold(font: &FontId) -> bool {
+    matches!(&font.family, egui::FontFamily::Name(n) if n.as_ref() == "semibold")
+}
+
 /// Paints one elided line, vertically centred in `rect`. Returns whether it was cut.
+/// Kurdish, Arabic, Persian and Hebrew text is shaped and ordered by Windows.
 pub fn text_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> bool {
+    if bidi::needs_native(text) {
+        if let Some(cut) = bidi::paint(ui, rect, text, font.size, is_bold(&font), color, false) {
+            return cut;
+        }
+    }
     let galley = elided(ui, text, font, color, rect.width());
     let cut = galley.elided;
     ui.painter().galley(
@@ -334,6 +347,11 @@ pub fn text_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) ->
 
 /// Like [`text_in`], right-aligned.
 pub fn text_in_right(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) {
+    if bidi::needs_native(text)
+        && bidi::paint(ui, rect, text, font.size, is_bold(&font), color, true).is_some()
+    {
+        return;
+    }
     let galley = elided(ui, text, font, color, rect.width());
     ui.painter().galley(
         pos2(
@@ -343,6 +361,48 @@ pub fn text_in_right(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color
         galley,
         color,
     );
+}
+
+/// Like [`text_in`] for a file or folder name that something follows on the
+/// same line: returns the width the text took and whether it was cut.
+pub fn name_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> (f32, bool) {
+    if bidi::needs_native(text) {
+        if let Some(natural) = bidi::measure(ui, text, font.size, is_bold(&font)) {
+            if let Some(cut) = bidi::paint(ui, rect, text, font.size, is_bold(&font), color, false)
+            {
+                return (natural.x.min(rect.width()), cut);
+            }
+        }
+    }
+    let galley = elided(ui, text, font, color, rect.width());
+    let (width, cut) = (galley.size().x, galley.elided);
+    ui.painter().galley(
+        pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    (width, cut)
+}
+
+/// A one-line label for a name or path, cut with an ellipsis when it does
+/// not fit. Right-to-left text is drawn by Windows.
+pub fn path_label(ui: &mut Ui, text: &str, size: f32, bold: bool, color: Color32) -> Response {
+    bidi::label(ui, text, size, bold, color)
+}
+
+/// Like [`path_label`], but ordinary text wraps over several lines.
+pub fn path_label_wrapped(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    bold: bool,
+    color: Color32,
+) -> Response {
+    if bidi::needs_native(text) {
+        return bidi::label(ui, text, size, bold, color);
+    }
+    let font = if bold { semibold(size) } else { regular(size) };
+    ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).wrap())
 }
 
 /// A designed empty / error state: icon, title, explanation.
@@ -378,7 +438,11 @@ pub fn busy_state(ui: &mut Ui, title: &str, text: &str) {
         ui.add_space((ui.available_height() * 0.25).clamp(24.0, 160.0));
         ui.add(egui::Spinner::new().size(34.0).color(p.accent));
         ui.add_space(12.0);
-        ui.label(RichText::new(title).font(semibold(18.0)));
+        if bidi::needs_native(title) {
+            bidi::label(ui, title, 18.0, true, p.text);
+        } else {
+            ui.label(RichText::new(title).font(semibold(18.0)));
+        }
         ui.add_space(2.0);
         ui.scope(|ui| {
             ui.set_max_width(560.0);

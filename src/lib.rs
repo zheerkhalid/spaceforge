@@ -4,11 +4,13 @@
 //! only parses the command line and opens the window. Everything except the
 //! window builds without the `gui` feature.
 pub mod analysis;
+pub mod cleanup;
 pub mod cli;
 pub mod demo;
 pub mod drives;
 pub mod export;
 pub mod filetypes;
+pub mod history;
 pub mod scan;
 pub mod selftest;
 pub mod settings;

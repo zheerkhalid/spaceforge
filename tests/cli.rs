@@ -311,6 +311,39 @@ fn snapshots_and_compare() {
 }
 
 #[test]
+fn cleanup_suggestions_are_listed_and_nothing_is_deleted() {
+    let s = Sandbox::new("cleanup");
+    let data = PathBuf::from(s.data());
+    std::fs::write(data.join("app.exe.4242.dmp"), vec![b'd'; 5000]).unwrap();
+    let list = s.file("cleanup.csv");
+    let (code, out, err) = run(&["--scan", &s.data(), "--cleanup", &list, "--no-mft"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Cleanup suggestions written: "), "{out}");
+    assert!(out.contains("nothing was deleted"), "{out}");
+    assert!(out.contains("Crash dumps and logs (1 entry)"), "{out}");
+
+    let bytes = std::fs::read(&list).unwrap();
+    assert_eq!(&bytes[..3], b"\xEF\xBB\xBF");
+    let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+    let lines: Vec<&str> = text.split("\r\n").collect();
+    assert_eq!(lines[0], spaceforge::cleanup::CSV_HEADER);
+    let row = lines
+        .iter()
+        .find(|l| l.contains("app.exe.4242.dmp"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(row.starts_with("Crash dumps and logs,"), "{row}");
+    assert!(row.contains(",File,5000,"), "{row}");
+    // Listing is all it does: every file is still there.
+    assert!(data.join("app.exe.4242.dmp").exists());
+    assert!(data.join("readme.txt").exists());
+
+    // --cleanup alone is something to do; without a file name it is a usage error.
+    let (code, _, err) = run(&["--scan", &s.data(), "--cleanup"]);
+    assert_eq!(code, Some(cli::EXIT_USAGE));
+    assert!(err.contains("--cleanup needs a file name"), "{err}");
+}
+
+#[test]
 fn bad_usage_and_failures() {
     let s = Sandbox::new("usage");
     let data = s.data();

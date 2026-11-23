@@ -1,6 +1,8 @@
 //! The egui user interface.
 mod app;
+mod bidi;
 mod charts;
+mod cleanup_view;
 mod compare_view;
 mod drives_view;
 mod lists_view;

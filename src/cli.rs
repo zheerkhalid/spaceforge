@@ -2,6 +2,7 @@
 //! without opening the window.
 
 use crate::analysis;
+use crate::cleanup;
 use crate::export::{self, ExportOptions, Format};
 use crate::scan::{self, Method, Progress, ScanOptions};
 use crate::snapshot::{self, Diff};
@@ -14,11 +15,13 @@ use std::path::Path;
 pub const USAGE: &str =
     "  SpaceForge.exe --scan <path> [--scan <path>...] --export <file.csv|.html|.json>
         [--format csv|html|json] [--depth <n>] [--folders-only] [--min-size <n>[K|M|G|T]]
-        [--no-mft] [--owners] [--threads <n>] [--snapshot <file.sfsnap>] [--top <n>] [--quiet]
+        [--no-mft] [--owners] [--threads <n>] [--snapshot <file.sfsnap>] [--top <n>]
+        [--cleanup <file.csv>] [--quiet]
                                    scan without opening the window and write a report
-                                   (--export, --snapshot and --top can be combined; at least
-                                   one is needed. HTML reports go 3 levels deep unless
-                                   --depth is given.)
+                                   (--export, --snapshot, --top and --cleanup can be
+                                   combined; at least one is needed. HTML reports go 3
+                                   levels deep unless --depth is given. --cleanup lists
+                                   what could be cleaned up; it never deletes anything.)
   SpaceForge.exe --compare <old.sfsnap> <new.sfsnap> [--export <changes.csv>] [--top <n>] [--quiet]
                                    show what grew and shrank between two snapshots";
 
@@ -56,6 +59,7 @@ struct Options {
     threads: usize,
     snapshot: Option<String>,
     top: Option<usize>,
+    cleanup: Option<String>,
     quiet: bool,
 }
 
@@ -139,6 +143,7 @@ fn parse(args: &[String]) -> Result<Options, Failure> {
             }
             "--export" => o.export = Some(value("a file name")?),
             "--snapshot" => o.snapshot = Some(value("a file name")?),
+            "--cleanup" => o.cleanup = Some(value("a file name")?),
             "--format" => {
                 let v = value("csv, html or json")?;
                 o.format = Some(Format::from_name(&v).ok_or_else(|| {
@@ -234,8 +239,8 @@ fn file_size(path: &str) -> String {
 }
 
 fn run_scan(o: &Options, out: &mut dyn Write) -> Result<(), Failure> {
-    if o.export.is_none() && o.snapshot.is_none() && o.top.is_none() {
-        return usage("Nothing to do with the scan: add --export, --snapshot or --top.");
+    if o.export.is_none() && o.snapshot.is_none() && o.top.is_none() && o.cleanup.is_none() {
+        return usage("Nothing to do with the scan: add --export, --snapshot, --top or --cleanup.");
     }
     let format = match (&o.export, o.format) {
         (None, Some(_)) => return usage("--format needs --export."),
@@ -380,6 +385,40 @@ fn run_scan(o: &Options, out: &mut dyn Write) -> Result<(), Failure> {
 
     if let Some(n) = o.top {
         print_top(&tree, n, out).map_err(io_failed)?;
+    }
+
+    if let Some(file) = &o.cleanup {
+        let rules = cleanup::Rules::new(crate::util::now_unix());
+        let found = cleanup::suggest(&tree, ROOT, &rules);
+        let rows = cleanup::export_csv(
+            &tree,
+            &found,
+            crate::sys::utc_offset_secs(),
+            Path::new(file),
+        )
+        .map_err(Failure::Failed)?;
+        if !o.quiet {
+            (|| -> std::io::Result<()> {
+                writeln!(
+                    out,
+                    "Cleanup suggestions written: {file} ({} entries, {} in all; nothing was deleted)",
+                    fmt_count(rows),
+                    fmt_size(found.total(false))
+                )?;
+                for g in found.groups.iter().filter(|g| g.count > 0) {
+                    writeln!(
+                        out,
+                        "{:>12}  {} ({} {})",
+                        fmt_size(g.size),
+                        g.kind.label(),
+                        fmt_count(g.count),
+                        if g.count == 1 { "entry" } else { "entries" }
+                    )?;
+                }
+                Ok(())
+            })()
+            .map_err(io_failed)?;
+        }
     }
     Ok(())
 }

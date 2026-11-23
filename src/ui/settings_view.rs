@@ -24,9 +24,13 @@ fn row(ui: &mut Ui, title: &str, text: &str, control: impl FnOnce(&mut Ui)) {
     );
 }
 
-const SHORTCUTS: [(&str, &str); 12] = [
+const SHORTCUTS: [(&str, &str); 13] = [
     ("Ctrl+F", "Search files and folders"),
-    ("Ctrl+1 … Ctrl+8", "Switch between the pages"),
+    ("Ctrl+1 … Ctrl+9", "Switch between the pages"),
+    (
+        "Drag and drop",
+        "Drop a folder or drive on the window to scan it",
+    ),
     (
         "F5",
         "Refresh the selected folder, or scan everything again",
@@ -177,6 +181,17 @@ impl App {
                             self.restart_elevated(ui.ctx());
                         }
                     });
+                    row(
+                        ui,
+                        "Remember each scan",
+                        "Keeps the last two scans of every drive or folder as automatic snapshots, to show what grew since last time.",
+                        |ui| {
+                            if widgets::toggle(ui, self.settings.auto_snapshots, true).clicked() {
+                                self.settings.auto_snapshots = !self.settings.auto_snapshots;
+                                changed = true;
+                            }
+                        },
+                    );
                     row(
                         ui,
                         "Look up file owners",

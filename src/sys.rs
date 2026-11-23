@@ -13,9 +13,9 @@ use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{
-    SHFileOperationW, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
-    SHFILEOPSTRUCTW,
+    SHFileOperationW, SHQueryRecycleBinW, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SEE_MASK_INVOKEIDLIST,
+    SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHQUERYRBINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -213,6 +213,20 @@ pub fn is_protected_path(path: &str) -> bool {
     fixed.contains(&p)
 }
 
+/// The longest path the Recycle Bin takes (`MAX_PATH`, with its closing NUL).
+const RECYCLE_MAX_PATH: usize = 259;
+
+/// Why the Recycle Bin did not take `path`, in words the user can act on.
+fn recycle_refusal(path: &str, code: i32) -> String {
+    if path.encode_utf16().count() > RECYCLE_MAX_PATH {
+        "The path is longer than 260 characters, which the Recycle Bin cannot take. \
+         Use \"Delete permanently\" for this item instead."
+            .to_string()
+    } else {
+        format!("The Recycle Bin refused it (code {code:#x}). The item may be in use.")
+    }
+}
+
 /// Sends a file or folder to the Recycle Bin.
 pub fn recycle(path: &str) -> Result<(), String> {
     guard_write()?;
@@ -230,7 +244,7 @@ pub fn recycle(path: &str) -> Result<(), String> {
     };
     let code = unsafe { SHFileOperationW(&mut op) };
     if code != 0 {
-        return Err(format!("The Recycle Bin refused it (code {code:#x})."));
+        return Err(recycle_refusal(path, code));
     }
     if op.fAnyOperationsAborted.as_bool() {
         return Err("The operation was cancelled.".into());
@@ -239,6 +253,27 @@ pub fn recycle(path: &str) -> Result<(), String> {
         return Err("Windows reported success but the item is still there.".into());
     }
     Ok(())
+}
+
+/// What the Recycle Bins of all drives hold together: `(bytes, items)`.
+/// `None` when Windows does not say (or in demo mode, where nothing is read).
+pub fn recycle_bin_usage() -> Option<(u64, u64)> {
+    if is_demo() {
+        return None;
+    }
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    // A null root asks for every drive.
+    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.ok()?;
+    Some((info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64))
+}
+
+/// Opens the Recycle Bin in Explorer, where items can be restored or the bin emptied.
+pub fn open_recycle_bin() -> Result<(), String> {
+    guard_write()?;
+    shell_execute("open", "shell:RecycleBinFolder", "")
 }
 
 /// Deletes a file or folder for good. Junctions and symbolic links are
@@ -312,6 +347,29 @@ mod tests {
         assert!(delete_permanently(&sub.to_string_lossy()).is_err());
         assert!(delete_permanently("C:\\").is_err());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_refusal_names_the_long_path_when_that_is_the_reason() {
+        let short = recycle_refusal("C:\\Temp\\a.txt", 0x7c);
+        assert!(
+            short.contains("0x7c") && short.contains("in use"),
+            "{short}"
+        );
+        let long = format!("C:\\Temp\\{}", "x".repeat(300));
+        let said = recycle_refusal(&long, 0x7c);
+        assert!(said.contains("260 characters") && said.contains("Delete permanently"));
+        // Counted in UTF-16 units, as Windows does: 250 Kurdish letters fit.
+        let kurdish = format!("C:\\{}", "ڕ".repeat(250));
+        assert!(recycle_refusal(&kurdish, 2).contains("refused"));
+    }
+
+    #[test]
+    fn recycle_bin_usage_is_readable() {
+        // Only the totals are read; nothing in the bin is touched.
+        if let Some((bytes, items)) = recycle_bin_usage() {
+            assert!(items > 0 || bytes == 0);
+        }
     }
 
     #[test]

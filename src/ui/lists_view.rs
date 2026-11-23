@@ -238,17 +238,11 @@ impl App {
                         pos2(name_x, rect.top() + 5.0),
                         vec2(name_w - 14.0, 19.0),
                     );
-                    let galley = widgets::elided(
+                    let (gw, _) = widgets::name_in(
                         ui,
+                        Rect::from_min_size(top.min, vec2(top.width() - 90.0, top.height())),
                         tree.name(id),
                         semibold(13.5),
-                        p.text,
-                        top.width() - 90.0,
-                    );
-                    let gw = galley.size().x;
-                    ui.painter().galley(
-                        pos2(top.left(), top.center().y - galley.size().y / 2.0),
-                        galley,
                         p.text,
                     );
                     let mut bx = top.left() + gw + 8.0;

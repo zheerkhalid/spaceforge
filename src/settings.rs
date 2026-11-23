@@ -32,6 +32,9 @@ pub struct Settings {
     pub top_n: usize,
     /// Folders scanned most recently (newest first).
     pub recent: Vec<String>,
+    /// Keep the last two scans of every scanned place as automatic
+    /// snapshots, to show what grew since last time.
+    pub auto_snapshots: bool,
 }
 
 impl Default for Settings {
@@ -47,6 +50,7 @@ impl Default for Settings {
             recycle: true,
             top_n: 200,
             recent: Vec::new(),
+            auto_snapshots: true,
         }
     }
 }

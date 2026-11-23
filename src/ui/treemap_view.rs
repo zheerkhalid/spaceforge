@@ -5,6 +5,7 @@
 //! at any display scale), cached, and painted as one mesh that is rebuilt
 //! only when the layout, the highlight or the theme changes.
 
+use super::bidi;
 use super::theme::{pal, regular, semibold, Palette};
 use super::widgets;
 use crate::filetypes::{ext_rgb, Category};
@@ -486,13 +487,24 @@ impl TreemapView {
                         p.faint,
                     );
                 }
-                let name = widgets::elided(
-                    ui,
-                    tree.name(t.node),
-                    semibold(11.5),
-                    name_color,
-                    name_width,
-                );
+                let label = tree.name(t.node);
+                let name_rect = Rect::from_min_size(strip.min, vec2(name_width, strip.height()));
+                if bidi::needs_native(label)
+                    && bidi::paint_with(
+                        ui.ctx(),
+                        painter,
+                        name_rect,
+                        label,
+                        11.5,
+                        true,
+                        name_color,
+                        false,
+                    )
+                    .is_some()
+                {
+                    continue;
+                }
+                let name = widgets::elided(ui, label, semibold(11.5), name_color, name_width);
                 painter.galley(
                     pos2(strip.left(), strip.center().y - name.size().y / 2.0),
                     name,
@@ -512,10 +524,27 @@ impl TreemapView {
             } else {
                 ink_on(fill)
             };
-            let name =
-                widgets::elided(ui, tree.name(t.node), semibold(11.5), ink, r.width() - 10.0);
+            let label = tree.name(t.node);
+            let name = widgets::elided(ui, label, semibold(11.5), ink, r.width() - 10.0);
             let line = name.size().y;
-            painter.galley(pos2(r.left() + 5.0, r.top() + 3.0), name, ink);
+            let native = bidi::needs_native(label)
+                && bidi::paint_with(
+                    ui.ctx(),
+                    painter,
+                    Rect::from_min_size(
+                        pos2(r.left() + 5.0, r.top() + 3.0),
+                        vec2(r.width() - 10.0, line),
+                    ),
+                    label,
+                    11.5,
+                    true,
+                    ink,
+                    false,
+                )
+                .is_some();
+            if !native {
+                painter.galley(pos2(r.left() + 5.0, r.top() + 3.0), name, ink);
+            }
             if r.height() >= 8.0 + line * 2.0 {
                 let text = fmt_size(if params.by_alloc { n.alloc } else { n.size });
                 let soft = ink.gamma_multiply(0.78);
@@ -702,16 +731,9 @@ fn hover_card(ui: &mut Ui, tree: &Tree, node: NodeId, params: &TreemapParams) {
             CornerRadius::same(3),
             color,
         );
-        ui.add(egui::Label::new(RichText::new(tree.name(node)).font(semibold(13.5))).wrap());
+        widgets::path_label_wrapped(ui, tree.name(node), 13.5, true, p.text);
     });
-    ui.add(
-        egui::Label::new(
-            RichText::new(tree.path(node))
-                .font(regular(11.5))
-                .color(p.muted),
-        )
-        .wrap(),
-    );
+    widgets::path_label_wrapped(ui, &tree.path(node), 11.5, false, p.muted);
     ui.add_space(3.0);
     egui::Grid::new("treemap-card-grid")
         .num_columns(2)

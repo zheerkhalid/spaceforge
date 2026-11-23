@@ -365,6 +365,12 @@ pub fn tree(now: i64, older: bool) -> Tree {
         (100, 2500),
     );
     g.fill(docs, 40, 300 * MB, &["pdf", "docx", "txt"], (1, 900));
+    // Names in Kurdish and Arabic: drawn joined up and right to left.
+    let ku = g.dir(docs, "بەڵگەنامەکان");
+    g.file(ku, "ڕاپۆرتی ساڵانە 2025.pdf", 2 * GB + 300 * MB, 40);
+    g.file(ku, "وێنەکانی نەورۆز.zip", GB + 700 * MB, 250);
+    g.file(ku, "گۆرانی کوردی.mp3", 480 * MB, 600);
+    g.file(ku, "تقرير المشروع النهائي.docx", 260 * MB, 12);
     let pics = g.dir(u, "Pictures");
     g.bulk(
         pics,
@@ -421,7 +427,7 @@ pub fn tree(now: i64, older: bool) -> Tree {
     let app = g.dir(u, "AppData");
     g.tree.set_flag(app, flags::HIDDEN);
     let local = g.dir(app, "Local");
-    g.bulk(
+    let browser = g.bulk(
         local,
         "Browser",
         6,
@@ -430,6 +436,20 @@ pub fn tree(now: i64, older: bool) -> Tree {
         &["dat", "db", "ldb", "log", "bin"],
         (0, 60),
     );
+    // What the Cleanup page finds: caches and crash dumps.
+    g.bulk(
+        browser,
+        "Cache",
+        2,
+        60,
+        2 * GB + 400 * MB,
+        &["bin", "dat"],
+        (0, 30),
+    );
+    g.bulk(browser, "Code Cache", 2, 40, 620 * MB, &["bin"], (0, 45));
+    let dumps = g.dir(local, "CrashDumps");
+    g.file(dumps, "photo-studio.exe.8812.dmp", 940 * MB, 18);
+    g.file(dumps, "render-engine.exe.3120.dmp", 410 * MB, 71);
     g.bulk(
         local,
         "Temp",

@@ -1,6 +1,6 @@
 //! The Compare tab: saved snapshots and what changed between two scans.
 
-use super::app::{App, Msg};
+use super::app::{App, Msg, Tab};
 use super::theme::{pal, regular, semibold, Icon};
 use super::widgets;
 use crate::snapshot::{self, Change, Diff, SnapshotMeta};
@@ -42,6 +42,32 @@ pub struct CompareState {
 }
 
 impl CompareState {
+    /// Replaces the list (after a save, a delete or an automatic snapshot)
+    /// and keeps the two picked snapshots picked, wherever they are now.
+    pub fn set_snapshots(&mut self, list: Vec<(PathBuf, SnapshotMeta)>) {
+        let keep = |i: Option<usize>, old: &[(PathBuf, SnapshotMeta)]| {
+            i.and_then(|i| old.get(i))
+                .and_then(|(p, _)| list.iter().position(|(q, _)| q == p))
+        };
+        let (old, new) = (
+            keep(self.old, &self.snapshots),
+            keep(self.new, &self.snapshots),
+        );
+        let moved = old != self.old || new != self.new;
+        // A picked "newer" side that is gone must not silently turn into
+        // "the current scan".
+        let lost_new = self.new.is_some() && new.is_none();
+        self.old = if lost_new { None } else { old };
+        self.new = new;
+        if let (false, Some((_, _, generation))) = (lost_new, self.started_for) {
+            if moved {
+                // Same comparison, new positions: nothing to compute again.
+                self.started_for = self.old.map(|o| (o, self.new, generation));
+            }
+        }
+        self.snapshots = list;
+    }
+
     pub fn receive(&mut self, seq: u64, result: Result<Arc<Diff>, String>) {
         if self.pending != Some(seq) {
             return;
@@ -160,7 +186,7 @@ fn snapshot_title(meta: &SnapshotMeta, utc_offset: i64) -> String {
 }
 
 impl App {
-    fn snapshot_dir(&self) -> PathBuf {
+    pub(super) fn snapshot_dir(&self) -> PathBuf {
         self.app_dir.join("snapshots")
     }
 
@@ -287,12 +313,39 @@ impl App {
                                 .to_string(),
                         );
                     }
-                    Ok(snapshot::compare(&old, &t))
+                    // Only what both hold: a drive that is in the window but not
+                    // in the snapshot has not "appeared".
+                    snapshot::compare_common(&old, &t)
                 }
             });
             let _ = tx.send(Msg::Diff(seq, result.map(Arc::new)));
             c.request_repaint();
         });
+    }
+
+    /// Opens the Compare page with `path` as the older side and the scan in
+    /// the window as the newer one.
+    pub(super) fn show_changes_since(&mut self, path: &std::path::Path) {
+        let index = match self.compare.snapshots.iter().position(|(p, _)| p == path) {
+            Some(i) => i,
+            None if self.demo => return,
+            None => match snapshot::read_meta(path) {
+                Ok(meta) => {
+                    self.compare.snapshots.insert(0, (path.to_path_buf(), meta));
+                    if let Some(n) = self.compare.new.as_mut() {
+                        *n += 1;
+                    }
+                    0
+                }
+                Err(e) => {
+                    self.toast(e, true);
+                    return;
+                }
+            },
+        };
+        self.compare.old = Some(index);
+        self.compare.new = None;
+        self.tab = Tab::Compare;
     }
 
     fn delete_snapshot(&mut self, ctx: &egui::Context, index: usize) {
@@ -794,5 +847,47 @@ impl App {
                 self.compare.rows_dirty = true;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, created: i64) -> (PathBuf, SnapshotMeta) {
+        (
+            PathBuf::from(name),
+            SnapshotMeta {
+                created,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn picked_snapshots_stay_picked_when_the_list_changes() {
+        let mut c = CompareState {
+            snapshots: vec![entry("b", 2), entry("a", 1)],
+            old: Some(1),
+            new: Some(0),
+            started_for: Some((1, Some(0), 7)),
+            ..Default::default()
+        };
+        // An automatic snapshot appears at the top: both picks move down.
+        c.set_snapshots(vec![entry("auto", 3), entry("b", 2), entry("a", 1)]);
+        assert_eq!((c.old, c.new), (Some(2), Some(1)));
+        assert_eq!(c.started_for, Some((2, Some(1), 7)));
+        assert_eq!(c.snapshots.len(), 3);
+        // The same list again changes nothing.
+        c.set_snapshots(vec![entry("auto", 3), entry("b", 2), entry("a", 1)]);
+        assert_eq!((c.old, c.new), (Some(2), Some(1)));
+        // The newer side is deleted: the comparison is dropped rather than
+        // quietly turned into "against the current scan".
+        c.set_snapshots(vec![entry("auto", 3), entry("a", 1)]);
+        assert_eq!((c.old, c.new), (None, None));
+        // Picking against the current scan survives too.
+        c.old = Some(1);
+        c.set_snapshots(vec![entry("a", 1)]);
+        assert_eq!((c.old, c.new), (Some(0), None));
     }
 }

@@ -543,17 +543,20 @@ impl App {
                 } else {
                     regular(13.5)
                 };
-                let galley = widgets::elided(
+                let name_rect = Rect::from_min_max(
+                    pos2(name_left, rect.top()),
+                    pos2(
+                        name_left + (name_right - name_left).max(20.0),
+                        rect.bottom(),
+                    ),
+                );
+                let (name_w, cut) = widgets::name_in(
                     ui,
+                    name_rect,
                     tree.name(id),
                     font,
                     if dim { p.muted } else { p.text },
-                    (name_right - name_left).max(20.0),
                 );
-                let name_w = galley.size().x;
-                let cut = galley.elided;
-                ui.painter()
-                    .galley(pos2(name_left, cy - galley.size().y / 2.0), galley, p.text);
                 let mut bx = name_left + name_w + 8.0;
                 for (text, color) in flag_badges(&p, &n) {
                     if bx + 70.0 > name_right {
@@ -768,10 +771,7 @@ impl App {
                 Some(id) => {
                     let n = tree.node(id);
                     ui.label(RichText::new(fmt_size(n.size)).font(semibold(13.0)));
-                    ui.add(
-                        egui::Label::new(RichText::new(tree.path(id)).size(13.0).color(p.muted))
-                            .truncate(),
-                    );
+                    widgets::path_label(ui, &tree.path(id), 13.0, false, p.muted);
                 }
                 None => {
                     ui.label(

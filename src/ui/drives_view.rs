@@ -14,6 +14,14 @@ use std::sync::atomic::Ordering;
 
 const CARD_H: f32 = 176.0;
 
+fn capitalized(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 fn method_text(info: &ScanInfo) -> String {
     let how = match info.method {
         Method::Mft => "Fast scan (MFT)",
@@ -343,12 +351,7 @@ impl App {
                         for &id in denied.iter().take(40) {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(Icon::LOCK.glyph()).color(p.danger));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(tree.path(id)).size(13.0).color(p.text),
-                                    )
-                                    .truncate(),
-                                );
+                                widgets::path_label(ui, &tree.path(id), 13.0, false, p.text);
                             });
                         }
                         if denied.len() > 40 {
@@ -396,7 +399,7 @@ impl App {
                         regular(17.0),
                         p.accent,
                     );
-                    let name_w = (width - 52.0 - 420.0).max(140.0);
+                    let name_w = (width - 52.0 - 460.0).max(140.0);
                     let top = Rect::from_min_size(
                         pos2(rect.left() + 52.0, rect.top() + 7.0),
                         vec2(name_w, 20.0),
@@ -404,7 +407,15 @@ impl App {
                     widgets::text_in(ui, top, &info.path, semibold(14.0), p.text);
                     let mut sub = method_text(&info);
                     if info.denied > 0 {
-                        sub.push_str(&format!(" · {} folders not readable", info.denied));
+                        sub.push_str(&format!(
+                            " · {} {} not readable",
+                            info.denied,
+                            if info.denied == 1 {
+                                "folder"
+                            } else {
+                                "folders"
+                            }
+                        ));
                     }
                     if !info.note.is_empty() {
                         sub.push_str(" · ");
@@ -412,8 +423,20 @@ impl App {
                     }
                     let bottom = Rect::from_min_size(
                         pos2(rect.left() + 52.0, rect.top() + 27.0),
-                        vec2(width - 52.0 - 330.0, 18.0),
+                        vec2(width - 52.0 - 370.0, 18.0),
                     );
+                    // What changed since the scan before goes first: it is the news.
+                    let mut bottom = bottom;
+                    if let Some(since) = &info.since {
+                        let text = format!("{} · ", capitalized(&since.sentence(self.utc_offset)));
+                        let color = match since.size {
+                            d if d > 0 => p.warn,
+                            d if d < 0 => p.good,
+                            _ => p.muted,
+                        };
+                        let (w, _) = widgets::name_in(ui, bottom, &text, semibold(12.0), color);
+                        bottom.min.x += w;
+                    }
                     widgets::text_in(ui, bottom, &sub, regular(12.0), p.muted);
                     // Live numbers from the tree (they change after deletes).
                     let (size, alloc, files) = root
@@ -422,7 +445,7 @@ impl App {
                             (n.size, n.alloc, n.files as u64)
                         })
                         .unwrap_or((info.size, info.alloc, info.files));
-                    let x = rect.right() - 320.0;
+                    let x = rect.right() - 360.0;
                     widgets::text_in_right(
                         ui,
                         Rect::from_min_size(pos2(x, rect.top() + 7.0), vec2(200.0, 20.0)),
@@ -441,7 +464,7 @@ impl App {
                     let mut child = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(Rect::from_min_max(
-                                pos2(rect.right() - 108.0, rect.top() + 9.0),
+                                pos2(rect.right() - 148.0, rect.top() + 9.0),
                                 pos2(rect.right() - 8.0, rect.bottom() - 9.0),
                             ))
                             .layout(Layout::right_to_left(Align::Center))
@@ -456,6 +479,17 @@ impl App {
                     }
                     if widgets::icon_button(&mut child, Icon::REFRESH, "Scan again").clicked() {
                         self.actions.push(Action::Scan(info.path.clone()));
+                    }
+                    if let Some(since) = &info.since {
+                        if widgets::icon_button(
+                            &mut child,
+                            Icon::COMPARE,
+                            "See what changed since the scan before",
+                        )
+                        .clicked()
+                        {
+                            self.show_changes_since(&since.snapshot);
+                        }
                     }
                     if resp.clicked() {
                         self.open_root(&info.path);

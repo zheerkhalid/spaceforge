@@ -279,6 +279,7 @@ impl Icon {
     pub const ZOOM_IN: Icon = Icon("\u{E8A3}");
     pub const FILTER: Icon = Icon("\u{E71C}");
     pub const HOME: Icon = Icon("\u{E80F}");
+    pub const BROOM: Icon = Icon("\u{EA99}");
 
     /// The glyph, or an empty string when the icon font is unavailable.
     pub fn glyph(self) -> &'static str {
