@@ -1,6 +1,6 @@
 [package]
 name = "spaceforge"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "A fast disk space analyzer for Windows: see what fills your drives and take the space back"
 authors = ["Zheer Khalid (https://zheer.dev)"]
