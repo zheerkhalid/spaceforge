@@ -52,6 +52,8 @@ pub struct CleanupState {
     /// What the Recycle Bin holds: bytes and items.
     pub bin: Option<(u64, u64)>,
     pub bin_asked: Option<Instant>,
+    /// Show the suggestions from the scan instead of the junk cleaner.
+    pub from_scan: bool,
     /// For the demo screenshot of the confirmation: tick a few entries once.
     pub demo_pick: bool,
 }
@@ -384,7 +386,25 @@ impl App {
         }
     }
 
-    pub(super) fn cleanup_ui(&mut self, ui: &mut Ui, tree: &Tree) {
+    /// The Cleanup page: the junk cleaner, and suggestions from the scan.
+    pub(super) fn cleanup_page(&mut self, ui: &mut Ui, tree: &Tree) {
+        let names = ["Junk files", "Suggestions from your scan"];
+        ui.horizontal(|ui| {
+            if let Some(i) = widgets::segmented(ui, &names, self.cleanup.from_scan as usize) {
+                self.cleanup.from_scan = i == 1;
+            }
+        });
+        ui.add_space(4.0);
+        if !self.cleanup.from_scan {
+            self.junk_ui(ui);
+        } else if tree.is_empty() {
+            self.nothing_scanned(ui);
+        } else {
+            self.cleanup_ui(ui, tree);
+        }
+    }
+
+    fn cleanup_ui(&mut self, ui: &mut Ui, tree: &Tree) {
         let p = pal(ui);
         let by_alloc = self.settings.by_alloc;
         let found = self.ensure_cleanup(ui.ctx(), tree.generation());
@@ -435,7 +455,7 @@ impl App {
         let (mut ask, mut export) = (false, false);
         let busy = self.cleanup.busy;
         let has_rows = found.as_ref().is_some_and(|(s, _)| !s.is_empty());
-        Self::page_header(ui, "Cleanup", &subtitle, |ui| {
+        Self::page_header(ui, "Suggestions from your scan", &subtitle, |ui| {
             let label = if picked == 0 {
                 "Move to Recycle Bin".to_string()
             } else {

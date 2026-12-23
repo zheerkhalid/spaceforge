@@ -74,8 +74,11 @@ impl App {
             |_| {},
         );
         let mut changed = false;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
+        let mut area = egui::ScrollArea::vertical();
+        if self.junk.show_end {
+            area = area.vertical_scroll_offset(720.0);
+        }
+        area.auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width(860.0);
 
@@ -247,6 +250,66 @@ impl App {
                             }
                         },
                     );
+                });
+
+                ui.add_space(8.0);
+                widgets::section(ui, "Junk cleaning");
+                widgets::card(ui, |ui| {
+                    let mut again = false;
+                    row(
+                        ui,
+                        "Minimum age of temporary files",
+                        "Newer ones are left alone. Caches do not depend on it.",
+                        |ui| {
+                            let text = |d: u32| {
+                                if d == 1 {
+                                    "1 day".to_string()
+                                } else {
+                                    format!("{d} days")
+                                }
+                            };
+                            egui::ComboBox::from_id_salt("junk-age")
+                                .width(110.0)
+                                .selected_text(text(self.settings.clean_min_age))
+                                .show_ui(ui, |ui| {
+                                    for d in [1u32, 3, 7, 14, 30, 90] {
+                                        let age = &mut self.settings.clean_min_age;
+                                        again |= ui.selectable_value(age, d, text(d)).changed();
+                                    }
+                                });
+                        },
+                    );
+                    row(
+                        ui,
+                        "Remind me to clean",
+                        "Shown on the Drives page when it is time. Nothing is cleaned by itself.",
+                        |ui| {
+                            let text = |d: u32| match d {
+                                0 => "Never".to_string(),
+                                7 => "Every week".to_string(),
+                                30 => "Every month".to_string(),
+                                90 => "Every 3 months".to_string(),
+                                d => format!("Every {d} days"),
+                            };
+                            egui::ComboBox::from_id_salt("junk-remind")
+                                .width(130.0)
+                                .selected_text(text(self.settings.clean_remind_days))
+                                .show_ui(ui, |ui| {
+                                    for d in [0u32, 7, 30, 90] {
+                                        let days = &mut self.settings.clean_remind_days;
+                                        if ui.selectable_value(days, d, text(d)).changed() {
+                                            self.settings.clean_remind_since = self.now;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    again |= self.exclusions_ui(ui);
+                    if again {
+                        changed = true;
+                        self.forget_junk();
+                    }
                 });
 
                 ui.add_space(8.0);

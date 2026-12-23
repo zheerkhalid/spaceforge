@@ -7,7 +7,7 @@
 ### See what is filling your drive.
 
 A fast disk space analyzer for Windows, written in **Rust**.
-Scan a drive or folder and explore it as a sortable tree, a treemap, by file type, by size and by age, see what grew since last time, then clean up without rescanning.
+Scan a drive or folder and explore it as a sortable tree, a treemap, by file type, by size and by age, see what grew since last time, and clean up junk without losing sign-ins, history or passwords.
 
 <p>
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
@@ -22,7 +22,7 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
   <img alt="Right-to-left names" src="https://img.shields.io/badge/Kurdish%20%C2%B7%20Arabic%20names-drawn%20correctly-2F7BF6?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-154%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-188%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -40,7 +40,7 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 ---
 
 > [!NOTE]
-> **New in 1.2.0:** select several entries in a list and recycle them together, export any list as CSV, and stricter checks right before anything is deleted. See the [changelog](CHANGELOG.md).
+> **New in 1.3.0:** a junk cleaner for temporary files, crash reports and caches. It never touches sign-ins, history, address bar suggestions or passwords. See the [changelog](CHANGELOG.md).
 >
 > The fast NTFS scan (reading the file table as administrator) has been tested against synthetic NTFS images only, not yet on a real drive. If its result looks implausible, SpaceForge falls back to the normal folder walk automatically. The folder walk has been run on real drives with millions of files.
 
@@ -83,8 +83,8 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 <td valign="top">
 
 ### 🧹 Clean up
-- **Cleanup page:** temporary files, caches, crash dumps, old downloads, large and old files
-- Suggestions only: nothing is ticked for you, and what you tick goes to the Recycle Bin after you confirm
+- **Junk cleaner:** scan, look, clean. Temporary files, crash reports, browser and app caches ([details](#-the-junk-cleaner))
+- **Suggestions from your scan:** old downloads, large and old files and more; nothing is ticked for you, and what you tick goes to the Recycle Bin after you confirm
 - Open, show in Explorer, copy path, properties, delete with a confirmation
 - Totals update straight away, without a rescan
 - Select several entries in the lists and move them to the Recycle Bin together
@@ -116,6 +116,35 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 </tr>
 </table>
 
+## 🧹 The junk cleaner
+
+Press **Find junk** on the Drives page. The scan only looks. You then see what was found, by kind and with sizes, and one **Clean** button deletes what is ticked after you confirm.
+
+| | |
+|---|---|
+| **Ticked by default** | Your temporary files older than 7 days, crash dumps and error reports, caches of Chrome, Edge, Firefox, Brave, Opera, Vivaldi, Chromium, LibreWolf and Waterfox (all profiles), caches of Discord, Slack, Teams, Steam's built-in browser, Epic Games Launcher and Visual Studio Code |
+| **Off by default** | Recycle Bin, thumbnail and icon cache, graphics shader caches, Adobe media cache, package caches of npm, pip, NuGet, Cargo and Go |
+| **Off, needs administrator rights** | The Windows temporary folder, system crash reports, update downloads, delivery optimization files, old Windows logs, unpacked graphics driver installers. Windows asks once, and only if you tick one |
+| **Shown only** | A previous Windows installation, with a button to the Windows page that removes it |
+
+**What is always kept:** browser profiles, sign-ins and cookies, history, address bar suggestions, passwords, bookmarks, open tabs, form data, extensions, site data and settings. There is no option to clean them. This is enforced twice: the rules name exact cache folders, and the part that deletes refuses protected names and places on its own.
+
+**How it deletes**
+- Junk is deleted for good, because moving it to the Recycle Bin frees no space.
+- Each file is checked again right before it goes. Files that are in use, changed since the scan, too new or on your exclusion list stay, and the result says how many and why.
+- Links and junctions are never followed. Documents, Desktop, Pictures, Downloads and cloud folders are off limits.
+- A browser or app that is running is skipped. SpaceForge never closes a program for you.
+- The freed space is what the deleted files took on the disk, not an estimate.
+
+**What it does not do, on purpose**
+- **No registry cleaner.** Leftover registry entries take next to no space, and removing the wrong one can break Windows or a program.
+- **No memory "booster".** Windows manages memory itself; forcing it out makes programs load it again.
+- **No problem counts, warnings or promised speed gains.** Junk takes space, that is all. You get sizes, nothing else.
+
+**Regular cleaning:** Settings has an optional reminder (off by default). For a clean on a schedule, let the Windows Task Scheduler run `SpaceForge.exe --clean --yes`. It uses only the recommended kinds, your exclusion list and minimum age, and never asks for administrator rights.
+
+Good to know: only the standard temporary folder `%LOCALAPPDATA%\Temp` is cleaned. If you moved `%TEMP%` elsewhere, that folder is left alone.
+
 ## 🖼️ Screenshots
 
 <table>
@@ -132,7 +161,15 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 <td width="50%" align="center"><b>Compare snapshots</b><br><img src="docs/screenshots/compare.png" alt="Compare snapshots" /></td>
 </tr>
 <tr>
-<td width="50%" align="center"><b>Cleanup</b><br><img src="docs/screenshots/cleanup.png" alt="Cleanup suggestions" /></td>
+<td width="50%" align="center"><b>Junk found</b><br><img src="docs/screenshots/junk-result.png" alt="Junk by kind with sizes" /></td>
+<td width="50%" align="center"><b>What was freed</b><br><img src="docs/screenshots/junk-done.png" alt="Result of a cleaning" /></td>
+</tr>
+<tr>
+<td width="50%" align="center"><b>Look before you clean</b><br><img src="docs/screenshots/junk-files.png" alt="List of files of one kind" /></td>
+<td width="50%" align="center"><b>Junk, light theme</b><br><img src="docs/screenshots/light-junk-result.png" alt="Junk in the light theme" /></td>
+</tr>
+<tr>
+<td width="50%" align="center"><b>Suggestions from your scan</b><br><img src="docs/screenshots/cleanup.png" alt="Cleanup suggestions" /></td>
 <td width="50%" align="center"><b>Nothing goes without a yes</b><br><img src="docs/screenshots/cleanup-confirm.png" alt="Cleanup confirmation" /></td>
 </tr>
 <tr>
@@ -161,9 +198,9 @@ SpaceForge runs without administrator rights. **Restart as administrator** switc
 
 Good to know: a very large drive needs memory in proportion (about 680 MB for 8.9 million files and folders), and sending items to the Recycle Bin fails for paths over 260 characters, where permanent delete still works.
 
-Deleting from SpaceForge asks first and uses the Recycle Bin by default. USB sticks and network drives have no Recycle Bin; there, only permanent delete is offered. Folders it could not read are listed, so you know what the totals leave out.
+Deleting from SpaceForge asks first and uses the Recycle Bin by default (junk is the exception, see above). USB sticks and network drives have no Recycle Bin; there, only permanent delete is offered. Folders it could not read are listed, so you know what the totals leave out.
 
-The Cleanup page only looks in the places Windows and programs use for throwaway data (the temporary folders, cache folders below `AppData`, crash dump folders) and at your Downloads folder; a folder that merely happens to be called "Temp" or "Cache" among your documents is left alone. Files that a running program still holds open stay where they are.
+The suggestions from your scan only look in the places Windows and programs use for throwaway data (the temporary folders, cache folders below `AppData`, crash dump folders) and in your Downloads folder; a folder that merely happens to be called "Temp" or "Cache" among your documents is left alone. Files that a running program still holds open stay where they are.
 
 To show what grew since last time, SpaceForge keeps the last two scans of each drive or folder as automatic snapshots in `%LOCALAPPDATA%\SpaceForge\snapshots`. Turn this off under Settings, **Remember each scan**.
 
@@ -186,6 +223,8 @@ cargo test
 | `SpaceForge.exe --demo` | An invented drive |
 | `SpaceForge.exe --scan <path> --export out.csv` | Scan and export without the window |
 | `SpaceForge.exe --scan <path> --cleanup list.csv` | Write the cleanup suggestions to a file (deletes nothing) |
+| `SpaceForge.exe --clean-scan` | Show how much junk there is, by kind (deletes nothing) |
+| `SpaceForge.exe --clean --yes` | Delete the recommended kinds of junk for good |
 | `SpaceForge.exe --selftest` | Scan a generated temp tree and check the totals |
 
 ```
@@ -197,6 +236,7 @@ src/
   snapshot.rs  save and compare scans
   history.rs   automatic snapshots: what grew since last time
   cleanup.rs   cleanup suggestions (lists only, never deletes)
+  junk/        the junk cleaner: rules, scan, protection, deleting
   export.rs    CSV, HTML, JSON
   ui/          the egui interface
 ```

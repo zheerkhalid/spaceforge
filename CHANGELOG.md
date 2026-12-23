@@ -3,6 +3,23 @@
 All notable changes to SpaceForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-23
+
+### Added
+
+- **Junk cleaner.** The Cleanup page now scans for junk, shows it by kind with sizes, and cleans what is ticked after you confirm. You find it on the Drives page too. The earlier suggestions from your scan are still there, one click away.
+- **What it looks for:** your temporary files, crash dumps and error reports, caches of browsers (Chrome, Edge, Firefox, Brave, Opera, Vivaldi, Chromium, LibreWolf, Waterfox) and apps (Discord, Slack, Teams, Steam, Epic Games Launcher, Visual Studio Code). These are ticked by default. Off by default: the Recycle Bin, thumbnails, graphics caches, Adobe media cache, developer package caches, and Windows items that need administrator rights.
+- **Your browser stays yours.** Sign-ins, history, address bar suggestions, passwords, bookmarks, open tabs, form data, extensions and settings are never cleaned, and there is no option to do so. A browser that is running is skipped.
+- **Show files** lists what each kind contains before you decide. Right-click an entry to exclude it.
+- Afterwards you see how much space was really freed, what was left and why, and a history of earlier cleanings.
+- **Settings:** folders, files and patterns that are never cleaned, the minimum age of temporary files (7 days by default), and an optional reminder (off by default).
+- **Command line:** `--clean-scan` reports only, `--clean --yes` cleans the recommended kinds.
+
+### Notes
+
+- Junk is deleted for good. Moving it to the Recycle Bin would free no space.
+- A previous Windows installation is shown with a button to the Windows page that removes it; SpaceForge does not delete it itself.
+
 ## [1.2.0] - 2026-12-23
 
 ### Added

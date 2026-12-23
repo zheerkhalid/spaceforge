@@ -5,6 +5,7 @@ mod charts;
 mod cleanup_view;
 mod compare_view;
 mod drives_view;
+mod junk_view;
 mod lists_view;
 mod settings_view;
 mod theme;

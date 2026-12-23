@@ -3,6 +3,7 @@
 
 use super::bidi;
 use super::cleanup_view::{CleanupKey, CleanupState};
+use super::junk_view::JunkState;
 use super::theme::{self, pal, pal_ctx, regular, semibold, Icon};
 use super::treemap_view::TreemapView;
 use super::widgets;
@@ -245,6 +246,12 @@ pub enum Msg {
         failed: Vec<(NodeId, String, String, Left)>,
     },
     RecycleBin(Option<(u64, u64)>),
+    /// A junk scan ended (its number, what it found).
+    JunkFound(u64, Result<Arc<crate::junk::Report>, String>),
+    /// A cleaning ended, with what went wrong as a whole.
+    JunkCleaned(crate::junk::Outcome, Vec<String>),
+    /// A folder was picked for the exclusion list.
+    Exclude(String),
 }
 
 /// A pending "really delete?" question.
@@ -325,6 +332,7 @@ pub struct App {
 
     // Cleanup
     pub(super) cleanup: CleanupState,
+    pub(super) junk: JunkState,
 
     pub(super) confirm: Option<Confirm>,
     pub(super) about_open: bool,
@@ -459,6 +467,7 @@ impl App {
             focus_search: false,
             compare: Default::default(),
             cleanup: Default::default(),
+            junk: Default::default(),
             confirm: None,
             about_open: false,
             toasts: Vec::new(),
@@ -489,6 +498,7 @@ impl App {
             app.toast(text, true);
         }
         app.apply_view(options.view.as_deref().unwrap_or(""));
+        app.apply_junk_view(ctx, options.view.as_deref().unwrap_or(""));
         app
     }
 
@@ -594,9 +604,13 @@ impl App {
                     }
                 }
             }
-            "cleanup" => self.tab = Tab::Cleanup,
+            "cleanup" => {
+                self.tab = Tab::Cleanup;
+                self.cleanup.from_scan = true;
+            }
             "cleanup-confirm" => {
                 self.tab = Tab::Cleanup;
+                self.cleanup.from_scan = true;
                 self.cleanup.demo_pick = true;
             }
             "settings" => self.tab = Tab::Settings,
@@ -627,6 +641,33 @@ impl App {
                     });
                 }
             }
+            _ => {}
+        }
+    }
+
+    /// The steps of the junk cleaner, for screenshots. Outside the demo only
+    /// the page itself opens: a scan is the user's to start.
+    fn apply_junk_view(&mut self, ctx: &egui::Context, view: &str) {
+        let Some(step) = view.strip_prefix("junk") else {
+            return;
+        };
+        self.tab = Tab::Cleanup;
+        self.elevated &= !self.demo; // the usual case
+        if !self.demo || step.is_empty() {
+            return;
+        }
+        self.start_junk_scan(ctx);
+        match step {
+            "-admin" => self.junk.show_end = true,
+            "-settings" => {
+                self.tab = Tab::Settings;
+                self.junk.show_end = true;
+                self.settings.clean_remind_days = 30;
+                self.settings.clean_exclude = vec!["C:\\Tools\\build-cache".into(), "*.log".into()];
+            }
+            "-files" => self.show_junk_files("user-temp"),
+            "-confirm" => self.junk.confirm = true,
+            "-done" => self.start_cleaning(ctx),
             _ => {}
         }
     }
@@ -1069,6 +1110,15 @@ impl App {
                 },
                 Msg::Cleanup(key, result) => self.cleanup.receive(key, result),
                 Msg::RecycleBin(usage) => self.cleanup.bin = usage,
+                Msg::JunkFound(run, result) => self.junk_found(run, result),
+                Msg::JunkCleaned(outcome, problems) => self.junk_cleaned(outcome, problems),
+                Msg::Exclude(path) => {
+                    if !self.settings.clean_exclude.contains(&path) {
+                        self.settings.clean_exclude.push(path);
+                        self.save_junk_settings();
+                        self.forget_junk();
+                    }
+                }
                 Msg::BatchDeleted { done, failed } => {
                     let count = done.len() as u64;
                     let mut freed = 0u64;
@@ -1695,6 +1745,10 @@ impl App {
                 self.confirm = None;
             } else if self.cleanup.confirm.is_some() {
                 self.cleanup.confirm = None;
+            } else if self.junk.confirm {
+                self.junk.confirm = false;
+            } else if self.junk.files.is_some() {
+                self.junk.files = None;
             } else if self.about_open {
                 self.about_open = false;
             } else if self.map_highlight.is_some() {
@@ -1705,7 +1759,13 @@ impl App {
                 self.selected = None;
             }
         }
-        if typing || self.confirm.is_some() || self.cleanup.confirm.is_some() || self.about_open {
+        let junk_page = self.tab == Tab::Cleanup && !self.cleanup.from_scan;
+        if typing
+            || junk_page
+            || self.confirm.is_some()
+            || self.cleanup.confirm.is_some()
+            || self.about_open
+        {
             return;
         }
         let marked = self.tab.has_list() && !self.marked.is_empty();
@@ -1774,7 +1834,10 @@ impl App {
         }
         let busy = self.report_pending.is_some()
             || self.cleanup.pending.is_some()
-            || (self.tab == Tab::Cleanup && self.cleanup.result.is_none())
+            || (self.tab == Tab::Cleanup
+                && self.cleanup.from_scan
+                && self.cleanup.result.is_none())
+            || self.junk.busy()
             || !self.jobs.is_empty()
             || self.search.pending()
             || self.compare.pending();
@@ -1984,7 +2047,10 @@ impl App {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(9), p.hover);
                     }
-                    let needs_scan = !matches!(tab, Tab::Drives | Tab::Compare | Tab::Settings);
+                    let needs_scan = !matches!(
+                        tab,
+                        Tab::Drives | Tab::Compare | Tab::Cleanup | Tab::Settings
+                    );
                     let fg = if active {
                         p.text
                     } else if needs_scan && !has_scan {
@@ -2314,7 +2380,7 @@ impl App {
     }
 
     /// Shown by the analysis tabs while there is nothing to analyze.
-    fn nothing_scanned(&mut self, ui: &mut Ui) {
+    pub(super) fn nothing_scanned(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         if let Some(job) = self.jobs.first() {
             let files = job.progress.files.load(Ordering::Relaxed);
@@ -2380,7 +2446,10 @@ impl eframe::App for App {
                         self.selected = None;
                     }
                 }
-                let needs_scan = !matches!(self.tab, Tab::Drives | Tab::Compare | Tab::Settings);
+                let needs_scan = !matches!(
+                    self.tab,
+                    Tab::Drives | Tab::Compare | Tab::Cleanup | Tab::Settings
+                );
                 if needs_scan && tree.is_empty() {
                     self.nothing_scanned(ui);
                     return;
@@ -2394,7 +2463,7 @@ impl eframe::App for App {
                     Tab::Age => self.age_ui(ui, tree),
                     Tab::Search => self.search_ui(ui, tree),
                     Tab::Compare => self.compare_ui(ui, tree),
-                    Tab::Cleanup => self.cleanup_ui(ui, tree),
+                    Tab::Cleanup => self.cleanup_page(ui, tree),
                     Tab::Settings => self.settings_ui(ui),
                 }
             });
@@ -2402,6 +2471,7 @@ impl eframe::App for App {
         self.apply_actions(ctx);
         self.confirm_dialog(ctx);
         self.batch_dialog(ctx);
+        self.junk_dialogs(ctx);
         self.about_dialog(ctx);
         self.drop_hint(ctx);
         self.toasts_ui(ctx);
@@ -2425,6 +2495,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.junk.progress.cancel.store(true, Ordering::SeqCst);
         for j in &self.jobs {
             j.progress.cancel.store(true, Ordering::SeqCst);
         }

@@ -36,6 +36,18 @@ pub struct Settings {
     /// Keep the last two scans of every scanned place as automatic
     /// snapshots, to show what grew since last time.
     pub auto_snapshots: bool,
+    /// Junk rules the user switched on that are off by default, by id.
+    pub clean_on: Vec<String>,
+    /// Junk rules the user switched off that are on by default, by id.
+    pub clean_off: Vec<String>,
+    /// Folders, files and patterns the junk cleaner leaves alone.
+    pub clean_exclude: Vec<String>,
+    /// Days a temporary file must be untouched before it counts as junk.
+    pub clean_min_age: u32,
+    /// Remind of a cleaning after this many days; 0 = never.
+    pub clean_remind_days: u32,
+    /// When the reminder was switched on, Unix seconds.
+    pub clean_remind_since: i64,
 }
 
 impl Default for Settings {
@@ -52,6 +64,12 @@ impl Default for Settings {
             top_n: 200,
             recent: Vec::new(),
             auto_snapshots: true,
+            clean_on: Vec::new(),
+            clean_off: Vec::new(),
+            clean_exclude: Vec::new(),
+            clean_min_age: crate::junk::DEFAULT_AGE_DAYS,
+            clean_remind_days: 0,
+            clean_remind_since: 0,
         }
     }
 }
@@ -89,7 +107,44 @@ impl Settings {
         s.top_n = s.top_n.clamp(10, 5000);
         s.threads = s.threads.min(64);
         s.recent.truncate(8);
+        s.clean_min_age = s.clean_min_age.clamp(1, 365);
+        s.clean_remind_days = s.clean_remind_days.min(365);
         (s, note)
+    }
+
+    /// What the junk cleaner goes by.
+    pub fn clean_options(&self, now: i64) -> crate::junk::Options {
+        crate::junk::Options {
+            exclusions: crate::junk::Exclusions::new(&self.clean_exclude),
+            min_age_days: self.clean_min_age,
+            now,
+        }
+    }
+
+    /// Is this junk rule ticked? Its default, unless the user changed it.
+    pub fn clean_ticked(&self, rule: &crate::junk::Rule) -> bool {
+        let changed = if rule.default_on() {
+            &self.clean_off
+        } else {
+            &self.clean_on
+        };
+        rule.cleanable() && (rule.default_on() != changed.iter().any(|id| id == rule.id))
+    }
+
+    pub fn set_clean_ticked(&mut self, rule: &crate::junk::Rule, on: bool) {
+        self.clean_on.retain(|id| id != rule.id);
+        self.clean_off.retain(|id| id != rule.id);
+        match (rule.default_on(), on) {
+            (true, false) => self.clean_off.push(rule.id.into()),
+            (false, true) if rule.cleanable() => self.clean_on.push(rule.id.into()),
+            _ => {}
+        }
+    }
+
+    /// Should the window remind of a cleaning? `last`: when one was made.
+    pub fn clean_due(&self, last: Option<i64>, now: i64) -> bool {
+        let from = last.unwrap_or(0).max(self.clean_remind_since);
+        self.clean_remind_days > 0 && now - from >= self.clean_remind_days as i64 * 86_400
     }
 
     /// Takes over every field that is valid on its own.
@@ -170,5 +225,53 @@ mod tests {
         assert_eq!(Settings::load_reporting(&dir), (s, None));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_from_before_the_junk_cleaner_load_with_its_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("spaceforge-settings-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // As SpaceForge 1.2 wrote it.
+        let old = r#"{"theme":"Light","by_alloc":true,"use_mft":false,"owners":false,"threads":4,
+            "treemap_free_space":true,"treemap_pane":false,"recycle":true,"top_n":100,
+            "recent":["D:\\X"],"auto_snapshots":false}"#;
+        std::fs::write(dir.join("settings.json"), old).unwrap();
+        let (mut s, note) = Settings::load_reporting(&dir);
+        assert_eq!(note, None);
+        assert!(s.by_alloc && !s.auto_snapshots && s.threads == 4);
+        assert_eq!((s.clean_min_age, s.clean_remind_days), (7, 0));
+        for r in crate::junk::RULES {
+            assert_eq!(s.clean_ticked(r), r.default_on(), "{}", r.id);
+        }
+        // Choices are remembered as what differs from the defaults.
+        let rule = |id| crate::junk::rule(id).unwrap();
+        s.set_clean_ticked(rule("chrome"), false);
+        s.set_clean_ticked(rule("npm"), true);
+        s.set_clean_ticked(rule("windows-old"), true);
+        s.clean_exclude = vec!["*.keep".into()];
+        s.clean_min_age = 0;
+        s.save(&dir).unwrap();
+        let mut s = Settings::load(&dir);
+        assert!(!s.clean_ticked(rule("chrome")) && s.clean_ticked(rule("npm")));
+        assert!(!s.clean_ticked(rule("windows-old")));
+        assert_eq!((s.clean_min_age, s.clean_exclude.len()), (1, 1));
+        s.set_clean_ticked(rule("chrome"), true);
+        s.set_clean_ticked(rule("npm"), false);
+        assert!(s.clean_on.is_empty() && s.clean_off.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_reminder_is_off_until_asked_for() {
+        const DAY: i64 = 86_400;
+        let mut s = Settings::default();
+        assert!(!s.clean_due(None, 1000 * DAY));
+        s.clean_remind_days = 30;
+        s.clean_remind_since = 1000 * DAY;
+        assert!(!s.clean_due(None, 1029 * DAY));
+        assert!(s.clean_due(None, 1030 * DAY));
+        assert!(!s.clean_due(Some(1020 * DAY), 1030 * DAY));
+        assert!(s.clean_due(Some(1020 * DAY), 1050 * DAY));
     }
 }

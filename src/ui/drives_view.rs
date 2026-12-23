@@ -268,6 +268,7 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.junk_card(ui);
                 if !self.elevated
                     && widgets::banner(
                         ui,

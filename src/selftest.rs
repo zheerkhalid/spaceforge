@@ -65,6 +65,80 @@ impl Drop for Cleanup {
     }
 }
 
+/// A Windows where nothing runs and nothing can be asked for.
+struct QuietSystem;
+
+impl crate::junk::System for QuietSystem {
+    fn running(&self) -> Option<std::collections::HashSet<String>> {
+        Some(Default::default())
+    }
+    fn restart_pending(&self) -> bool {
+        false
+    }
+    fn recycle_bin(&self) -> Option<(u64, u64)> {
+        None
+    }
+    fn empty_recycle_bin(&self) -> Result<(), String> {
+        Err("not in the self-test".into())
+    }
+    fn clear_delivery_cache(&self) -> Result<(), String> {
+        Err("not in the self-test".into())
+    }
+}
+
+/// The junk cleaner on an invented user below `base`: every rule ticked, and
+/// still only the cache and the old temporary file go.
+fn junk_stage(base: &Path) -> Result<String, String> {
+    use crate::junk::{clean, scan, Options, Places, Progress, RULES};
+    let user = base.join("user");
+    let places = Places {
+        local: user.join("Local"),
+        roaming: user.join("Roaming"),
+        local_low: user.join("LocalLow"),
+        program_data: base.join("junk-programdata"),
+        windows: base.join("junk-windows"),
+        system_drive: base.join("junk-drive"),
+        personal: vec![user.join("Documents")],
+        profile: user.clone(),
+    };
+    let chrome = places.local.join("Google\\Chrome\\User Data\\Default");
+    let keep = [
+        "History",
+        "Cookies",
+        "Login Data",
+        "Web Data",
+        "Preferences",
+    ];
+    mkdir(&chrome.join("Cache\\Cache_Data"))?;
+    mkdir(&places.local.join("Temp"))?;
+    for name in keep {
+        write(&chrome.join(name), 20_000)?;
+    }
+    let cache = chrome.join("Cache\\Cache_Data\\f_000001");
+    let temp = places.local.join("Temp\\old.tmp");
+    write(&cache, 50_000)?;
+    write(&temp, 50_000)?;
+    // As if it was a month later, so that the temporary file is old.
+    let opts = Options::new(crate::util::now_unix() + 30 * 86_400);
+    let progress = Progress::default();
+    let report = scan(&places, &QuietSystem, &opts, None, &progress);
+    let ids: Vec<&str> = RULES.iter().map(|r| r.id).collect();
+    let done = clean(&places, &QuietSystem, &report, &ids, &opts, &progress)?;
+    check(done.files() == 2, "the junk cleaner deletes two files")?;
+    check(
+        !cache.exists() && !temp.exists(),
+        "the cache and the old temporary file are gone",
+    )?;
+    for name in keep {
+        let ok = std::fs::read(chrome.join(name)).is_ok_and(|b| b == vec![b'x'; 20_000]);
+        check(ok, &format!("the browser's {name} file is unchanged"))?;
+    }
+    Ok(format!(
+        "junk cleaner: {} freed on an invented profile, browser data unchanged",
+        fmt_size(done.freed())
+    ))
+}
+
 /// Runs every stage and returns the log lines, or the first failure.
 /// `recycle` also sends one generated file to the Recycle Bin (it stays there).
 pub fn run_with(recycle: bool) -> Result<Vec<String>, String> {
@@ -502,6 +576,8 @@ pub fn run_with(recycle: bool) -> Result<Vec<String>, String> {
             fmt_size(out.tree.memory_bytes() as u64)
         ));
     }
+
+    log.push(junk_stage(&base)?);
 
     drop(_cleanup_out);
     drop(_cleanup);

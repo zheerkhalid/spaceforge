@@ -11,7 +11,8 @@ const USAGE_HEAD: &str = "SpaceForge
   SpaceForge.exe --demo            show an invented scan; nothing on this PC is read or changed
   SpaceForge.exe --screenshot <png>
         [--view drives|tree|treemap|types|largest|largest-folders|age|search|compare|
-                cleanup|cleanup-confirm|names|settings|about|delete] [--light]
+                cleanup|cleanup-confirm|junk|junk-result|junk-admin|junk-files|
+                junk-confirm|junk-done|junk-settings|names|settings|about|delete] [--light]
                                    render the window to a PNG and exit (use with --demo)
   SpaceForge.exe --selftest [--recycle]
                                    generate a temp folder tree, scan it, check sizes, hard
@@ -20,6 +21,10 @@ const USAGE_HEAD: &str = "SpaceForge
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The copy that runs with administrator rights does this and nothing else.
+    if args.iter().any(|a| a == spaceforge::junk::elevated::FLAG) {
+        std::process::exit(spaceforge::junk::elevated::child(&args));
+    }
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let value = |flag: &str| {
         args.iter()
@@ -32,13 +37,19 @@ fn main() -> eframe::Result<()> {
         || has("/?")
         || has("--selftest")
         || has("--scan")
-        || has("--compare");
+        || has("--compare")
+        || has("--clean")
+        || has("--clean-scan");
     if console {
         spaceforge::sys::attach_parent_console();
     }
 
     if has("--help") || has("-h") || has("/?") {
-        println!("{USAGE_HEAD}\n{}", spaceforge::cli::USAGE);
+        println!(
+            "{USAGE_HEAD}\n{}\n{}",
+            spaceforge::cli::USAGE,
+            spaceforge::junk::cli::USAGE
+        );
         return Ok(());
     }
     if has("--selftest") {
@@ -56,6 +67,9 @@ fn main() -> eframe::Result<()> {
                 std::process::exit(1);
             }
         }
+    }
+    if let Some(code) = spaceforge::junk::cli::run(&args) {
+        std::process::exit(code);
     }
     if let Some(code) = spaceforge::cli::run(&args) {
         std::process::exit(code);
