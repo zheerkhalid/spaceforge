@@ -24,7 +24,7 @@ fn row(ui: &mut Ui, title: &str, text: &str, control: impl FnOnce(&mut Ui)) {
     );
 }
 
-const SHORTCUTS: [(&str, &str); 13] = [
+const SHORTCUTS: [(&str, &str); 14] = [
     ("Ctrl+F", "Search files and folders"),
     ("Ctrl+1 … Ctrl+9", "Switch between the pages"),
     (
@@ -41,7 +41,8 @@ const SHORTCUTS: [(&str, &str); 13] = [
     ),
     ("Enter", "Show the selected item in Explorer"),
     ("Backspace", "Go up one folder (focus and treemap zoom)"),
-    ("Delete", "Delete the selected item (asks first)"),
+    ("Ctrl or Shift+click", "Select several entries in a list"),
+    ("Delete", "Delete what is selected (asks first)"),
     ("Shift+Delete", "Delete permanently (asks first)"),
     ("Ctrl+C", "Copy the path of the selected item"),
     (

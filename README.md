@@ -22,7 +22,7 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
   <img alt="Right-to-left names" src="https://img.shields.io/badge/Kurdish%20%C2%B7%20Arabic%20names-drawn%20correctly-2F7BF6?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-142%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-154%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -40,7 +40,7 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 ---
 
 > [!NOTE]
-> **New in 1.1.0:** a Cleanup page, "what grew since last time" after every scan, drag and drop, and Kurdish and Arabic names drawn correctly. See the [changelog](CHANGELOG.md).
+> **New in 1.2.0:** select several entries in a list and recycle them together, export any list as CSV, and stricter checks right before anything is deleted. See the [changelog](CHANGELOG.md).
 >
 > The fast NTFS scan (reading the file table as administrator) has been tested against synthetic NTFS images only, not yet on a real drive. If its result looks implausible, SpaceForge falls back to the normal folder walk automatically. The folder walk has been run on real drives with millions of files.
 
@@ -87,6 +87,8 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 - Suggestions only: nothing is ticked for you, and what you tick goes to the Recycle Bin after you confirm
 - Open, show in Explorer, copy path, properties, delete with a confirmation
 - Totals update straight away, without a rescan
+- Select several entries in the lists and move them to the Recycle Bin together
+- Right before deleting, the disk is compared with the scan: a swapped drive or folder is refused
 - Refresh a single folder
 
 </td>
@@ -98,7 +100,7 @@ Scan a drive or folder and explore it as a sortable tree, a treemap, by file typ
 - Every scan is remembered: scan again later and see **what grew since last time**
 - Save a scan as a snapshot of your own
 - **Compare two snapshots** to see what grew and what shrank
-- Export to CSV, HTML or JSON
+- Export to CSV, HTML or JSON, or save any list as CSV
 
 </td>
 <td valign="top">
@@ -159,7 +161,7 @@ SpaceForge runs without administrator rights. **Restart as administrator** switc
 
 Good to know: a very large drive needs memory in proportion (about 680 MB for 8.9 million files and folders), and sending items to the Recycle Bin fails for paths over 260 characters, where permanent delete still works.
 
-Deleting from SpaceForge asks first and uses the Recycle Bin by default. Folders it could not read are listed, so you know what the totals leave out.
+Deleting from SpaceForge asks first and uses the Recycle Bin by default. USB sticks and network drives have no Recycle Bin; there, only permanent delete is offered. Folders it could not read are listed, so you know what the totals leave out.
 
 The Cleanup page only looks in the places Windows and programs use for throwaway data (the temporary folders, cache folders below `AppData`, crash dump folders) and at your Downloads folder; a folder that merely happens to be called "Temp" or "Cache" among your documents is left alone. Files that a running program still holds open stay where they are.
 

@@ -2,11 +2,12 @@
 //! sent to the Recycle Bin after a confirmation. Nothing is ever ticked or
 //! removed on its own.
 
-use super::app::{App, Msg};
+use super::app::{App, Left, Msg};
 use super::theme::{pal, pal_ctx, regular, semibold, Icon, Palette};
 use super::tree_view::paint_node_icon;
 use super::widgets;
 use crate::cleanup::{self, Item, Kind, Rules, Suggestions};
+use crate::remove::Target;
 use crate::sys;
 use crate::tree::{flags, NodeId, Tree, ROOT};
 use crate::util::{fmt_age, fmt_count, fmt_date, fmt_size};
@@ -32,7 +33,7 @@ pub struct CleanupKey {
 
 /// The ticked entries, waiting for the user's yes or no.
 pub struct Batch {
-    pub items: Vec<(NodeId, String)>,
+    pub items: Vec<(NodeId, Target)>,
     pub size: u64,
     pub files: u64,
 }
@@ -111,7 +112,24 @@ fn throwaway(s: &Suggestions, by_alloc: bool) -> u64 {
         .sum()
 }
 
-fn items_text(n: u64) -> String {
+/// The live entries without those inside another one of them: a folder takes
+/// its contents along.
+fn outermost(tree: &Tree, picked: Vec<NodeId>) -> Vec<NodeId> {
+    let all: HashSet<NodeId> = picked.into_iter().filter(|&id| tree.is_live(id)).collect();
+    let inside = |id: NodeId| {
+        let mut up = tree.node(id).parent;
+        while up != ROOT && up != crate::tree::NONE {
+            if all.contains(&up) {
+                return true;
+            }
+            up = tree.node(up).parent;
+        }
+        false
+    };
+    all.iter().copied().filter(|&id| !inside(id)).collect()
+}
+
+pub(super) fn items_text(n: u64) -> String {
     format!("{} {}", fmt_count(n), if n == 1 { "item" } else { "items" })
 }
 
@@ -199,15 +217,9 @@ impl App {
         });
     }
 
-    /// Turns the ticked entries into a question for the user.
-    fn ask_batch(&mut self, tree: &Tree) {
-        let mut picked: Vec<NodeId> = self
-            .cleanup
-            .checked
-            .iter()
-            .copied()
-            .filter(|&id| tree.is_live(id))
-            .collect();
+    /// Turns the picked entries into a question for the user.
+    pub(super) fn ask_batch(&mut self, tree: &Tree, picked: Vec<NodeId>) {
+        let mut picked = outermost(tree, picked);
         picked.sort_by(|&a, &b| tree.node(b).size.cmp(&tree.node(a).size).then(a.cmp(&b)));
         let mut batch = Batch {
             items: Vec::with_capacity(picked.len()),
@@ -224,7 +236,7 @@ impl App {
             }
             batch.size += n.size;
             batch.files += if n.is_dir() { n.files as u64 } else { 1 };
-            batch.items.push((id, path));
+            batch.items.push((id, self.target(tree, id)));
         }
         if refused > 0 {
             self.toast(
@@ -249,6 +261,7 @@ impl App {
                     t.remove(*id);
                 }
                 self.cleanup.checked.remove(id);
+                self.marked.remove(id);
             }
             drop(t);
             self.tree_rows_dirty = true;
@@ -266,10 +279,13 @@ impl App {
         let (tx, c) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let (mut done, mut failed) = (Vec::new(), Vec::new());
-            for (id, path) in batch.items {
-                match sys::recycle(&path) {
-                    Ok(()) => done.push((id, path)),
-                    Err(e) => failed.push((id, path, e)),
+            for (id, target) in batch.items {
+                match target.remove(false) {
+                    Ok(()) => done.push((id, target.path)),
+                    Err(e) => {
+                        let left = Left::after(&target, false);
+                        failed.push((id, target.path, e, left));
+                    }
                 }
             }
             let _ = tx.send(Msg::BatchDeleted { done, failed });
@@ -305,8 +321,8 @@ impl App {
                 ui.label(
                     RichText::new(
                         "They stay in the Recycle Bin until you empty it, so you can bring them \
-                         back, and the space is freed only then. Items too large for the bin \
-                         are deleted for good by Windows.",
+                         back, and the space is freed only then. If one is too large for the \
+                         bin, Windows asks before deleting it for good.",
                     )
                     .color(p.muted),
                 );
@@ -318,8 +334,8 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        for (_, path) in batch.items.iter().take(CONFIRM_LINES) {
-                            widgets::path_label(ui, path, 13.0, false, p.text);
+                        for (_, target) in batch.items.iter().take(CONFIRM_LINES) {
+                            widgets::path_label(ui, &target.path, 13.0, false, p.text);
                         }
                         if batch.items.len() > CONFIRM_LINES {
                             ui.label(
@@ -388,7 +404,7 @@ impl App {
                 .take(4)
                 .map(|i| i.id)
                 .collect();
-            self.ask_batch(tree);
+            self.ask_batch(tree, self.cleanup.checked.iter().copied().collect());
         }
         self.cleanup.checked.retain(|&id| tree.is_live(id));
         let picked = self.cleanup.checked.len() as u64;
@@ -452,7 +468,7 @@ impl App {
             self.export_cleanup(ui.ctx(), list.clone());
         }
         if ask {
-            self.ask_batch(tree);
+            self.ask_batch(tree, self.cleanup.checked.iter().copied().collect());
         }
 
         // The kinds of suggestion.
@@ -778,6 +794,22 @@ mod tests {
             names(&visible(&s, &t, None), &t),
             ["small.tmp", "crash.dmp"]
         );
+    }
+
+    #[test]
+    fn a_picked_folder_takes_its_picked_files_along() {
+        let (mut t, _) = sample();
+        let mut ids = Vec::new();
+        t.walk(ROOT, |id, _| ids.push(id));
+        let id = |name: &str| *ids.iter().find(|&&i| t.name(i) == name).unwrap();
+        let (temp, big, dump) = (id("Temp"), id("big.tmp"), id("crash.dmp"));
+        let mut left = outermost(&t, vec![big, temp, dump, big]);
+        left.sort();
+        let mut want = vec![temp, dump];
+        want.sort();
+        assert_eq!(left, want);
+        t.remove(temp);
+        assert_eq!(outermost(&t, vec![big, temp, dump]), [dump]);
     }
 
     #[test]

@@ -311,6 +311,12 @@ pub fn suggest(tree: &Tree, root: NodeId, rules: &Rules) -> Suggestions {
         .collect();
     let mut add = |kind: Kind, id: NodeId| {
         let n = tree.node(id);
+        // Deleting a placeholder deletes the file in the cloud, too.
+        let mut in_cloud = false;
+        tree.walk(id, |_, n| in_cloud |= n.has(flags::OFFLINE));
+        if in_cloud {
+            return;
+        }
         if n.size == 0 && n.alloc == 0 {
             return; // nothing to gain
         }
@@ -445,11 +451,13 @@ pub fn export_csv(
 ) -> Result<u64, String> {
     crate::sys::guard_write()?;
     let fail = |e: io::Error| format!("Could not write \"{}\": {e}", path.display());
-    let file = std::fs::File::create(path).map_err(fail)?;
-    let mut out = io::BufWriter::new(file);
-    let rows = write_csv(tree, suggestions, utc_offset, &mut out).map_err(fail)?;
-    out.flush().map_err(fail)?;
-    Ok(rows)
+    crate::util::write_file(path, |file| {
+        let mut out = io::BufWriter::new(file);
+        let rows = write_csv(tree, suggestions, utc_offset, &mut out)?;
+        out.flush()?;
+        Ok(rows)
+    })
+    .map_err(fail)
 }
 
 #[cfg(test)]
@@ -504,6 +512,22 @@ mod tests {
         let g = s.group(Kind::Temp);
         assert_eq!((g.count, g.size, g.files), (3, 54 * MB, 3));
         assert!(!s.items().any(|i| i.id == temp || i.id == wtemp));
+    }
+
+    #[test]
+    fn files_that_live_in_the_cloud_are_never_suggested() {
+        let mut t = Tree::new();
+        let (_, _, local) = profile(&mut t);
+        let temp = dir(&mut t, local, "Temp");
+        let here = file(&mut t, temp, "here.tmp", 5 * MB, 2);
+        let old = NOW - 90 * DAY;
+        t.add(temp, "cloud.tmp", flags::OFFLINE, 5 * MB, 0, old);
+        let sub = dir(&mut t, temp, "mixed");
+        file(&mut t, sub, "a.tmp", 5 * MB, 90);
+        t.add(sub, "b.tmp", flags::OFFLINE, 5 * MB, 0, old);
+        t.aggregate();
+        let s = suggest(&t, ROOT, &Rules::new(NOW));
+        assert_eq!(s.items().map(|i| i.id).collect::<Vec<_>>(), [here]);
     }
 
     #[test]

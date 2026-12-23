@@ -3,6 +3,27 @@
 All notable changes to SpaceForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-23
+
+### Added
+
+- **Select several items in a list.** In Largest, Age and size, and Search, tick entries (or use Ctrl+click and Shift+click) and move them to the Recycle Bin together, after one confirmation.
+- **Export list** on the same three pages saves exactly what is shown, a search result for example, as a CSV table.
+
+### Fixed
+
+- **Deleting checks the disk first.** A scan can be old by the time you delete something from it. If another drive has the drive letter now, or a folder on the way was replaced by a link to somewhere else, SpaceForge refuses and asks you to scan again.
+- **Drives without a Recycle Bin** (USB sticks, network drives): "Move to Recycle Bin" deleted the item for good and still reported it as recycled. SpaceForge now says that the drive has no bin. If an item is too large for the bin, Windows asks before deleting it for good.
+- Names that end in a dot or a space could send the neighbouring item to the Recycle Bin instead. Such items can now only be deleted permanently, which hits the right one.
+- Junctions and folder links could not be deleted permanently. Now the link goes and what it points to stays.
+- More of Windows is protected: the core Windows folders with everything in them, boot files, other users' profiles, the folders above a protected one, and the same places reached through a network path, a junction or a different spelling.
+- When a folder could only be deleted in part, the view went on showing all of it. The message now says so and the folder is read again.
+- Refreshing a folder that no longer exists takes it out of the view, and F5 works when a file is selected.
+- The Cleanup page suggested files that are only in the cloud, where deleting them would have removed the online copy.
+- "What grew since last time" compared scans with and without administrator rights, which see different folders.
+- A failed export or automatic snapshot no longer destroys the older file, and a damaged settings file loses only the damaged entries; a copy is kept.
+- A mistyped command line option is reported instead of opening the window.
+
 ## [1.1.1] - 2026-12-19
 
 ### Changed
@@ -43,5 +64,6 @@ First release.
 - Snapshots, comparing two snapshots, and export to CSV, HTML and JSON.
 - Command line scanning and export, an optional Explorer menu entry, dark and light themes, a setup program and a portable build.
 
+[1.2.0]: https://github.com/zheerkhalid/spaceforge/releases/tag/v1.2.0
 [1.1.0]: https://github.com/zheerkhalid/spaceforge/releases/tag/v1.1.0
 [1.0.0]: https://github.com/zheerkhalid/spaceforge/releases/tag/v1.0.0

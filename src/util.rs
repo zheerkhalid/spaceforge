@@ -66,6 +66,28 @@ pub fn filetime_to_unix(ft: u64) -> i64 {
     (ft / 10_000_000) as i64 - 11_644_473_600
 }
 
+/// Writes a file in one step: what was there before stays until the new
+/// content is complete, so a full disk or a crash never leaves half a file.
+pub fn write_file<T>(
+    path: &std::path::Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(format!(".{}.tmp", std::process::id()));
+    let temp = std::path::PathBuf::from(temp);
+    let write = || {
+        let mut file = std::fs::File::create(&temp)?;
+        let out = fill(&mut file)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(out)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
 /// Seconds since 1970, UTC.
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()

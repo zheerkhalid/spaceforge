@@ -10,6 +10,7 @@ use crate::analysis::{self, Bucket, CategoryStat, ExtStat, OwnerStat, SearchResu
 use crate::cleanup::Suggestions;
 use crate::drives::{self, Drive};
 use crate::history::{self, Baseline};
+use crate::remove::{Problem, Target};
 use crate::scan::{self, Method, Progress, ScanOptions};
 use crate::settings::Settings;
 use crate::snapshot::{Diff, SnapshotMeta};
@@ -54,6 +55,13 @@ pub enum Tab {
     Compare,
     Cleanup,
     Settings,
+}
+
+impl Tab {
+    /// Pages with a list in which several entries can be selected.
+    pub fn has_list(self) -> bool {
+        matches!(self, Tab::Largest | Tab::Age | Tab::Search)
+    }
 }
 
 /// How a scan differs from the scan of the same place before it (taken
@@ -121,6 +129,8 @@ pub struct ScanInfo {
     pub dirs: u64,
     pub size: u64,
     pub alloc: u64,
+    /// The volume that was scanned: a delete is refused on any other.
+    pub volume: Option<u32>,
     /// The change since the scan before, once it is known.
     pub since: Option<Since>,
 }
@@ -163,13 +173,39 @@ pub enum Action {
     Reveal(NodeId),
     CopyPath(NodeId),
     Properties(NodeId),
-    Delete { id: NodeId, permanent: bool },
+    Delete {
+        id: NodeId,
+        permanent: bool,
+    },
     Refresh(NodeId),
     Focus(NodeId),
     ShowInTree(NodeId),
     ShowInTreemap(NodeId),
     Scan(String),
     CloseRoot(NodeId),
+    /// Ask about the marked entries of the list.
+    DeleteMarked,
+}
+
+/// What a failed delete left behind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Left {
+    /// Everything, as far as can be told.
+    All,
+    /// Perhaps only a part of the folder.
+    Part,
+    /// Nothing: it was gone before.
+    Nothing,
+}
+
+impl Left {
+    pub(super) fn after(target: &Target, permanent: bool) -> Left {
+        match target.check() {
+            Err(Problem::Gone) => Left::Nothing,
+            Ok(()) if permanent && target.is_dir && !target.is_link => Left::Part,
+            _ => Left::All,
+        }
+    }
 }
 
 pub enum Msg {
@@ -180,7 +216,8 @@ pub enum Msg {
     Refreshed {
         path: String,
         old: NodeId,
-        result: Result<NodeId, String>,
+        /// `None`: the folder does not exist any more.
+        result: Result<Option<NodeId>, String>,
     },
     Report(ReportKey, Arc<Report>),
     Search(u64, Arc<SearchResult>),
@@ -188,7 +225,7 @@ pub enum Msg {
         id: NodeId,
         path: String,
         permanent: bool,
-        result: Result<(), String>,
+        result: Result<(), (String, Left)>,
     },
     PickedFolder(Option<PathBuf>),
     Snapshots(Vec<(PathBuf, SnapshotMeta)>),
@@ -205,7 +242,7 @@ pub enum Msg {
     /// A batch from the Cleanup page went to the Recycle Bin (or did not).
     BatchDeleted {
         done: Vec<(NodeId, String)>,
-        failed: Vec<(NodeId, String, String)>,
+        failed: Vec<(NodeId, String, String, Left)>,
     },
     RecycleBin(Option<(u64, u64)>),
 }
@@ -214,6 +251,9 @@ pub enum Msg {
 pub struct Confirm {
     pub id: NodeId,
     pub path: String,
+    pub target: Target,
+    /// Does the drive have a Recycle Bin at all?
+    pub bin: bool,
     pub is_dir: bool,
     pub size: u64,
     pub files: u64,
@@ -270,6 +310,10 @@ pub struct App {
     pub(super) report: Option<(ReportKey, Arc<Report>)>,
     pub(super) report_pending: Option<ReportKey>,
     pub(super) largest_mode: usize,
+    /// Entries picked in a list (Largest, Age, Search) to go together.
+    pub(super) marked: HashSet<NodeId>,
+    /// What is being deleted right now.
+    pub(super) deleting: Vec<String>,
     pub(super) age_mode: usize,
 
     // Search
@@ -355,10 +399,10 @@ impl App {
         } else {
             sys::app_dir()
         };
-        let mut settings = if options.demo {
-            Settings::default()
+        let (mut settings, damaged) = if options.demo {
+            (Settings::default(), None)
         } else {
-            Settings::load(&app_dir)
+            Settings::load_reporting(&app_dir)
         };
         if options.light {
             settings.theme = crate::settings::ThemeChoice::Light;
@@ -408,6 +452,8 @@ impl App {
             report: None,
             report_pending: None,
             largest_mode: 0,
+            marked: HashSet::new(),
+            deleting: Vec::new(),
             age_mode: 0,
             search: Default::default(),
             focus_search: false,
@@ -439,6 +485,9 @@ impl App {
                 app.tab = Tab::Tree;
             }
         }
+        if let Some(text) = damaged {
+            app.toast(text, true);
+        }
         app.apply_view(options.view.as_deref().unwrap_or(""));
         app
     }
@@ -464,6 +513,7 @@ impl App {
                     dirs: n.dirs as u64,
                     size: n.size,
                     alloc: n.alloc,
+                    volume: None,
                     since: before_c.filter(|_| i == 0).map(|old| Since {
                         snapshot: PathBuf::from(
                             "C:\\Users\\Alex\\AppData\\Local\\SpaceForge\\snapshots\\scan-last-month.sfsnap",
@@ -516,6 +566,14 @@ impl App {
                 self.tab = Tab::Largest;
                 self.largest_mode = 1;
             }
+            "largest-selected" => {
+                self.tab = Tab::Largest;
+                self.marked = crate::analysis::largest_files(&tree, ROOT, 5, false)
+                    .into_iter()
+                    .skip(1)
+                    .take(3)
+                    .collect();
+            }
             "age" => self.tab = Tab::Age,
             "search" => {
                 self.tab = Tab::Search;
@@ -559,6 +617,8 @@ impl App {
                     self.confirm = Some(Confirm {
                         id,
                         path: tree.path(id),
+                        target: Target::of(&tree, id, None),
+                        bin: true,
                         is_dir: true,
                         size: n.size,
                         files: n.files as u64,
@@ -621,6 +681,7 @@ impl App {
             self.scan_options(),
         );
         std::thread::spawn(move || {
+            let volume = sys::volume_serial(&path);
             let result = scan::scan(&path, &opts, &progress).map(|out| {
                 let root = out.tree.roots().first().copied().unwrap_or(ROOT);
                 let n = *out.tree.node(root);
@@ -634,6 +695,7 @@ impl App {
                     dirs: n.dirs as u64,
                     size: n.size,
                     alloc: n.alloc,
+                    volume,
                     since: None,
                 };
                 let reset = integrate(&shared, out.tree, &info.path);
@@ -646,12 +708,20 @@ impl App {
 
     /// Reads one folder again and swaps it into the tree.
     fn start_refresh(&mut self, ctx: &egui::Context, id: NodeId) {
-        let (path, is_root) = {
+        let (id, path, is_root, target) = {
             let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
-            if !t.is_live(id) || !t.node(id).is_dir() {
+            if !t.is_live(id) || id == ROOT {
                 return;
             }
-            (t.path(id), t.node(id).has(flags::ROOT))
+            // A file or a link is refreshed with the folder it is in.
+            let n = t.node(id);
+            let id = if n.is_dir() && !n.has(flags::REPARSE) {
+                id
+            } else {
+                n.parent
+            };
+            let is_root = t.node(id).has(flags::ROOT);
+            (id, t.path(id), is_root, self.target(&t, id))
         };
         if is_root {
             self.start_scan(ctx, &path);
@@ -677,14 +747,28 @@ impl App {
             ..self.scan_options()
         };
         std::thread::spawn(move || {
-            let result = scan::scan(&path, &opts, &progress).and_then(|out| {
+            let read_again = || {
+                let fresh = match target.check() {
+                    Ok(()) => Some(scan::scan(&path, &opts, &progress)?.tree),
+                    Err(Problem::Gone) => None,
+                    Err(Problem::Changed(why)) => return Err(why),
+                };
                 let mut t = shared.write().unwrap_or_else(|e| e.into_inner());
                 if !t.is_live(id) || !t.path(id).eq_ignore_ascii_case(&path) {
                     return Err("The folder is no longer part of the scan.".to_string());
                 }
-                t.replace(id, &out.tree)
-                    .ok_or_else(|| "The folder could not be read again.".to_string())
-            });
+                match fresh {
+                    Some(fresh) => t
+                        .replace(id, &fresh)
+                        .map(Some)
+                        .ok_or_else(|| "The folder could not be read again.".to_string()),
+                    None => {
+                        t.remove(id);
+                        Ok(None)
+                    }
+                }
+            };
+            let result = read_again();
             let _ = tx.send(Msg::Refreshed {
                 path,
                 old: id,
@@ -767,7 +851,55 @@ impl App {
         self.report.as_ref().map(|(_, r)| (r.clone(), fresh))
     }
 
+    /// What a delete of `id` is held against right before it happens.
+    pub(super) fn target(&self, tree: &Tree, id: NodeId) -> Target {
+        let root = tree.path(tree.root_of(id));
+        let scan = self
+            .scans
+            .iter()
+            .find(|s| s.path.eq_ignore_ascii_case(&root));
+        Target::of(tree, id, scan.and_then(|s| s.volume))
+    }
+
+    /// Takes an item that is not on the disk any more out of the view.
+    fn forget_node(&mut self, id: NodeId, path: &str) -> Option<u64> {
+        let mut t = self.tree.write().unwrap_or_else(|e| e.into_inner());
+        let known = t.is_live(id) && t.path(id) == path;
+        let freed = known.then(|| t.node(id).alloc);
+        if known {
+            t.remove(id);
+        }
+        drop(t);
+        self.cleanup.checked.remove(&id);
+        self.marked.remove(&id);
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        self.tree_rows_dirty = true;
+        freed
+    }
+
+    /// Shows what a failed delete left on the disk.
+    fn after_failed_delete(&mut self, ctx: &egui::Context, id: NodeId, path: &str, left: Left) {
+        match left {
+            Left::All => {}
+            Left::Nothing => {
+                self.forget_node(id, path);
+            }
+            Left::Part => {
+                let same = {
+                    let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+                    t.is_live(id) && t.path(id) == path
+                };
+                if same {
+                    self.start_refresh(ctx, id);
+                }
+            }
+        }
+    }
+
     fn reset_view_state(&mut self) {
+        self.marked.clear();
         self.scope = ROOT;
         self.selected = None;
         self.expanded.clear();
@@ -830,7 +962,21 @@ impl App {
                 Msg::Refreshed { path, old, result } => {
                     self.jobs.retain(|j| j.refresh_of != Some(old));
                     match result {
-                        Ok(new) => {
+                        Ok(None) => {
+                            self.expanded.remove(&old);
+                            if self.selected == Some(old) {
+                                self.selected = None;
+                            }
+                            if self.scope == old {
+                                self.set_scope(ROOT);
+                            }
+                            self.tree_rows_dirty = true;
+                            self.toast(
+                                format!("{path} does not exist any more and was taken out."),
+                                false,
+                            );
+                        }
+                        Ok(Some(new)) => {
                             if self.expanded.remove(&old) {
                                 self.expanded.insert(new);
                             }
@@ -859,22 +1005,16 @@ impl App {
                     path,
                     permanent,
                     result,
-                } => match result {
-                    Ok(()) => {
-                        let mut t = self.tree.write().unwrap_or_else(|e| e.into_inner());
-                        let size = if t.is_live(id) && t.path(id) == path {
-                            let size = t.node(id).alloc;
-                            t.remove(id);
-                            size
-                        } else {
-                            0
-                        };
-                        drop(t);
-                        if self.selected == Some(id) {
-                            self.selected = None;
-                        }
-                        self.tree_rows_dirty = true;
-                        self.drives = drives::list();
+                } => {
+                    if let Some(i) = self.deleting.iter().position(|p| *p == path) {
+                        self.deleting.remove(i);
+                    }
+                    self.drives = drives::list();
+                    if let Err((e, left)) = result {
+                        self.toast(e, true);
+                        self.after_failed_delete(ctx, id, &path, left);
+                    } else {
+                        let size = self.forget_node(id, &path).unwrap_or(0);
                         self.toast(
                             format!(
                                 "{} {path} ({} freed{}).",
@@ -889,8 +1029,7 @@ impl App {
                             false,
                         );
                     }
-                    Err(e) => self.toast(e, true),
-                },
+                }
                 Msg::PickedFolder(Some(p)) => {
                     self.start_scan(ctx, &p.to_string_lossy());
                 }
@@ -900,8 +1039,11 @@ impl App {
                     Ok(base) => {
                         let offset = self.utc_offset;
                         let mut said = None;
+                        // Scans with and without administrator rights see
+                        // different folders: that is no growth.
+                        let elevated = self.elevated;
                         if let (Some(base), Some(info)) = (
-                            base,
+                            base.filter(|b| !history::other_rights(&b.meta.label, elevated)),
                             self.scans
                                 .iter_mut()
                                 .find(|s| s.path.eq_ignore_ascii_case(&path)),
@@ -928,25 +1070,13 @@ impl App {
                 Msg::Cleanup(key, result) => self.cleanup.receive(key, result),
                 Msg::RecycleBin(usage) => self.cleanup.bin = usage,
                 Msg::BatchDeleted { done, failed } => {
-                    let mut t = self.tree.write().unwrap_or_else(|e| e.into_inner());
-                    let (mut freed, mut count) = (0u64, 0u64);
+                    let count = done.len() as u64;
+                    let mut freed = 0u64;
                     for (id, path) in &done {
-                        if t.is_live(*id) && t.path(*id) == *path {
-                            freed += t.node(*id).alloc;
-                            count += 1;
-                            t.remove(*id);
-                        }
-                    }
-                    drop(t);
-                    for (id, _) in &done {
-                        self.cleanup.checked.remove(id);
-                        if self.selected == Some(*id) {
-                            self.selected = None;
-                        }
+                        freed += self.forget_node(*id, path).unwrap_or(0);
                     }
                     self.cleanup.busy = false;
                     self.cleanup.bin_asked = None;
-                    self.tree_rows_dirty = true;
                     self.drives = drives::list();
                     if count > 0 {
                         self.toast(
@@ -959,18 +1089,15 @@ impl App {
                             false,
                         );
                     }
-                    if let Some((_, path, error)) = failed.first() {
+                    if let Some((_, path, error, _)) = failed.first() {
                         let more = match failed.len() - 1 {
                             0 => String::new(),
-                            n => format!(" The same goes for {n} more."),
+                            n => format!(" {n} more could not be moved either."),
                         };
-                        self.toast(
-                            format!(
-                                "{path} could not be moved: {error}{more} \
-                                 Press F5 to see what is left."
-                            ),
-                            true,
-                        );
+                        self.toast(format!("{path} could not be moved: {error}{more}"), true);
+                    }
+                    for (id, path, _, left) in failed {
+                        self.after_failed_delete(ctx, id, &path, left);
                     }
                 }
                 Msg::SnapshotSaved(result) => match result {
@@ -1061,8 +1188,14 @@ impl App {
                                 true,
                             );
                         } else {
+                            let target = {
+                                let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+                                self.target(&t, id)
+                            };
                             self.confirm = Some(Confirm {
                                 id,
+                                target,
+                                bin: self.demo || sys::has_recycle_bin(&path),
                                 path,
                                 is_dir: n.is_dir(),
                                 size: n.size,
@@ -1071,6 +1204,14 @@ impl App {
                                 permanent,
                             });
                         }
+                    }
+                }
+                Action::DeleteMarked => {
+                    if !self.cleanup.busy {
+                        let shared = self.tree.clone();
+                        let t = shared.read().unwrap_or_else(|e| e.into_inner());
+                        let picked = self.marked.iter().copied().collect();
+                        self.ask_batch(&t, picked);
                     }
                 }
                 Action::Refresh(id) => self.start_refresh(ctx, id),
@@ -1162,13 +1303,13 @@ impl App {
             );
             return;
         }
+        self.deleting.push(c.path.clone());
         let (tx, cx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = if c.permanent {
-                sys::delete_permanently(&c.path)
-            } else {
-                sys::recycle(&c.path)
-            };
+            let result = c
+                .target
+                .remove(c.permanent)
+                .map_err(|e| (e, Left::after(&c.target, c.permanent)));
             let _ = tx.send(Msg::Deleted {
                 id: c.id,
                 path: c.path,
@@ -1192,7 +1333,7 @@ impl App {
             self.snapshot_dir(),
             path.to_string(),
         );
-        let now = now_unix();
+        let (now, elevated) = (now_unix(), self.elevated);
         std::thread::spawn(move || {
             let t = shared.read().unwrap_or_else(|e| e.into_inner());
             let Some(root) = t
@@ -1202,7 +1343,7 @@ impl App {
             else {
                 return;
             };
-            let result = history::record(&t, root, &dir, now);
+            let result = history::record(&t, root, &dir, now, elevated);
             drop(t);
             let _ = tx.send(Msg::AutoSnapshot { path, result });
             c.request_repaint();
@@ -1343,6 +1484,14 @@ impl App {
             }
         } else {
             ui.separator();
+            let marked = self.marked.len();
+            if marked > 1 && self.marked.contains(&id) && self.tab.has_list() {
+                let label = format!("Move {marked} selected items to Recycle Bin");
+                if ui.button(Icon::DELETE.with(&label)).clicked() {
+                    push(Action::DeleteMarked, ui);
+                }
+                return;
+            }
             if ui
                 .button(Icon::DELETE.with("Move to Recycle Bin"))
                 .clicked()
@@ -1550,6 +1699,8 @@ impl App {
                 self.about_open = false;
             } else if self.map_highlight.is_some() {
                 self.map_highlight = None;
+            } else if !self.marked.is_empty() {
+                self.marked.clear();
             } else {
                 self.selected = None;
             }
@@ -1557,8 +1708,12 @@ impl App {
         if typing || self.confirm.is_some() || self.cleanup.confirm.is_some() || self.about_open {
             return;
         }
+        let marked = self.tab.has_list() && !self.marked.is_empty();
+        if delete && marked {
+            self.actions.push(Action::DeleteMarked);
+        }
         if let Some(id) = self.selected {
-            if delete {
+            if delete && !marked {
                 self.actions.push(Action::Delete {
                     id,
                     permanent: shift || !self.settings.recycle,
@@ -1878,6 +2033,16 @@ impl App {
                                 .color(p.faint),
                         );
                     });
+                    if let Some(path) = self.deleting.first() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(4.0);
+                            ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                            ui.label(RichText::new("Deleting").size(12.5).color(p.muted));
+                            let name = path.rsplit('\\').next().unwrap_or(path);
+                            widgets::path_label(ui, name, 12.5, true, p.text);
+                        });
+                    }
                     // Running scans stay visible from every tab.
                     for job in self.jobs.iter().rev().take(3) {
                         ui.add_space(6.0);
@@ -1943,12 +2108,19 @@ impl App {
                 ui.label(
                     RichText::new(if confirm.permanent {
                         "It is removed from the disk right away and cannot be brought back."
+                    } else if !confirm.bin {
+                        "This drive has no Recycle Bin. The item can only be deleted \
+                         permanently; tick the box below if that is what you want."
                     } else {
                         "It stays in the Recycle Bin until you empty it, so the space is \
-                         freed only then. Items too large for the bin are deleted for good \
-                         by Windows."
+                         freed only then. If it is too large for the bin, Windows asks \
+                         before deleting it for good."
                     })
-                    .color(p.muted),
+                    .color(if confirm.permanent || confirm.bin {
+                        p.muted
+                    } else {
+                        p.warn
+                    }),
                 );
                 ui.add_space(6.0);
                 Frame::new()
@@ -1989,7 +2161,8 @@ impl App {
                         } else {
                             "Move to Recycle Bin"
                         };
-                        if widgets::danger_button(ui, label, true).clicked() {
+                        let possible = confirm.permanent || confirm.bin;
+                        if widgets::danger_button(ui, label, possible).clicked() {
                             decision = Some(true);
                         }
                         if widgets::ghost_button(ui, "Cancel").clicked() {

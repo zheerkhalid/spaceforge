@@ -61,7 +61,17 @@ fn main() -> eframe::Result<()> {
         std::process::exit(code);
     }
 
-    // Everything that is not an option is a drive or folder to scan.
+    // Everything that is not an option is a drive or folder to scan. A
+    // mistyped option must not open the window as if nothing was wrong.
+    const KNOWN: [&str; 4] = ["--demo", "--light", "--screenshot", "--view"];
+    if let Some(bad) = args
+        .iter()
+        .find(|a| a.starts_with("--") && !KNOWN.contains(&a.as_str()))
+    {
+        spaceforge::sys::attach_parent_console();
+        eprintln!("Error: Unknown option \"{bad}\". See SpaceForge.exe --help.");
+        std::process::exit(spaceforge::cli::EXIT_USAGE);
+    }
     let mut paths = Vec::new();
     let mut i = 0;
     while i < args.len() {

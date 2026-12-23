@@ -11,6 +11,7 @@ pub mod drives;
 pub mod export;
 pub mod filetypes;
 pub mod history;
+pub mod remove;
 pub mod scan;
 pub mod selftest;
 pub mod settings;

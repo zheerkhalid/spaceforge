@@ -2,6 +2,7 @@
 
 use super::app::{Action, App, Msg, Report, Tab};
 use super::charts::{self, Slice};
+use super::cleanup_view::items_text;
 use super::theme::{pal, regular, semibold, Icon};
 use super::tree_view::{flag_badges, paint_node_icon};
 use super::widgets;
@@ -13,9 +14,12 @@ use eframe::egui::{
     self, pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense,
     Stroke, Ui,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 
 const ROW_H: f32 = 44.0;
+/// The part of a row that ticks it.
+const TICK_W: f32 = 46.0;
 const DAY: i64 = 86_400;
 
 const SIZE_CHOICES: [(&str, Option<u64>, Option<u64>); 7] = [
@@ -153,6 +157,37 @@ fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
+/// A click on `id` in the list `ids`: `toggle` adds or takes away one entry,
+/// `range` adds everything from `anchor` on, a plain click starts over.
+fn mark(
+    marked: &mut HashSet<NodeId>,
+    ids: &[NodeId],
+    anchor: Option<NodeId>,
+    id: NodeId,
+    toggle: bool,
+    range: bool,
+) {
+    let place = |want: NodeId| ids.iter().position(|&i| i == want);
+    if range {
+        let Some(to) = place(id) else { return };
+        let from = anchor.and_then(place).unwrap_or(to);
+        if !toggle {
+            marked.clear();
+        }
+        marked.extend(&ids[from.min(to)..=from.max(to)]);
+    } else if toggle {
+        // Ctrl+click after a plain click: both are meant.
+        if let Some(first) = anchor.filter(|&a| marked.is_empty() && a != id) {
+            marked.extend(place(first).map(|_| first));
+        }
+        if !marked.remove(&id) {
+            marked.insert(id);
+        }
+    } else {
+        marked.clear();
+    }
+}
+
 fn stale_spinner(ui: &mut Ui, fresh: bool) {
     if !fresh {
         let p = pal(ui);
@@ -162,8 +197,19 @@ fn stale_spinner(ui: &mut Ui, fresh: bool) {
 
 impl App {
     /// A list of files or folders: name and location, sizes, date, type.
+    /// Several can be selected (tick, Ctrl+click, Shift+click) and moved to
+    /// the Recycle Bin together.
     pub(super) fn node_table(&mut self, ui: &mut Ui, tree: &Tree, ids: &[NodeId], salt: &str) {
         let p = pal(ui);
+        if !self.marked.is_empty() {
+            // What this list does not show must not go along unseen.
+            let shown: HashSet<NodeId> = ids.iter().copied().collect();
+            self.marked
+                .retain(|id| shown.contains(id) && tree.is_live(*id));
+        }
+        if !self.marked.is_empty() {
+            self.marked_bar(ui, tree);
+        }
         let width = ui.available_width();
         let (hrect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
         ui.painter().hline(
@@ -196,6 +242,7 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         let by_alloc = self.settings.by_alloc;
         let mut select = None;
+        let mut click = None;
         let mut reveal = None;
         egui::ScrollArea::vertical()
             .id_salt(salt)
@@ -208,7 +255,8 @@ impl App {
                         continue;
                     }
                     let n = *tree.node(id);
-                    if self.selected == Some(id) {
+                    let marked = self.marked.contains(&id);
+                    if self.selected == Some(id) || marked {
                         ui.painter().rect_filled(
                             rect.shrink2(vec2(0.0, 1.0)),
                             CornerRadius::same(8),
@@ -222,16 +270,24 @@ impl App {
                         );
                     }
                     let cy = rect.center().y;
-                    widgets::text_in(
-                        ui,
-                        Rect::from_min_size(
-                            pos2(rect.left() + 14.0, rect.top()),
-                            vec2(40.0, ROW_H),
-                        ),
-                        &(i + 1).to_string(),
-                        regular(12.5),
-                        p.faint,
-                    );
+                    let tick = Rect::from_min_size(rect.min, vec2(TICK_W, ROW_H));
+                    let on_tick = resp.hover_pos().is_some_and(|q| tick.contains(q));
+                    if marked || resp.hovered() {
+                        let r =
+                            Rect::from_center_size(pos2(rect.left() + 23.0, cy), vec2(18.0, 18.0));
+                        widgets::paint_checkbox(ui, r, Some(marked), on_tick);
+                    } else {
+                        widgets::text_in(
+                            ui,
+                            Rect::from_min_size(
+                                pos2(rect.left() + 14.0, rect.top()),
+                                vec2(40.0, ROW_H),
+                            ),
+                            &(i + 1).to_string(),
+                            regular(12.5),
+                            p.faint,
+                        );
+                    }
                     paint_node_icon(ui, pos2(rect.left() + 64.0, cy), tree, id);
                     // Name on top, the folder it is in below.
                     let top = Rect::from_min_size(
@@ -320,21 +376,120 @@ impl App {
                         };
                         widgets::paint_badge(ui, kind_rect, &label, fg);
                     }
-                    if resp.clicked() || resp.secondary_clicked() {
+                    if resp.clicked() {
+                        let keys = ui.input(|i| i.modifiers);
+                        let at = resp.interact_pointer_pos();
+                        let on_tick = at.is_some_and(|q| tick.contains(q));
+                        click = Some((id, keys.command || on_tick, keys.shift));
+                    }
+                    if resp.secondary_clicked() {
                         select = Some(id);
                     }
-                    if resp.double_clicked() {
+                    if resp.double_clicked() && !on_tick {
                         reveal = Some(id);
                     }
                     resp.context_menu(|ui| self.node_menu(ui, tree, id));
                 }
             });
+        if let Some((id, toggle, range)) = click {
+            mark(&mut self.marked, ids, self.selected, id, toggle, range);
+            // The start of a range stays where it is.
+            if !range || self.selected.is_none() {
+                self.selected = Some(id);
+            }
+        }
         if let Some(id) = select {
+            if !self.marked.contains(&id) {
+                self.marked.clear();
+            }
             self.selected = Some(id);
         }
         if let Some(id) = reveal {
             self.actions.push(Action::ShowInTree(id));
         }
+    }
+
+    /// How much is selected in the list, and what can be done with it.
+    fn marked_bar(&mut self, ui: &mut Ui, tree: &Tree) {
+        let p = pal(ui);
+        let by_alloc = self.settings.by_alloc;
+        let size: u64 = self
+            .marked
+            .iter()
+            .map(|&id| tree.node(id))
+            .map(|n| if by_alloc { n.alloc } else { n.size })
+            .sum();
+        let count = self.marked.len() as u64;
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 40.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add_space(14.0);
+                let text = format!("{} selected · {}", items_text(count), fmt_size(size));
+                ui.label(RichText::new(text).font(semibold(14.0)));
+                ui.label(
+                    RichText::new("Shift+click selects a range")
+                        .size(12.5)
+                        .color(p.faint),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = Icon::DELETE.with("Move to Recycle Bin");
+                    if widgets::danger_button(ui, &label, !self.cleanup.busy).clicked() {
+                        self.actions.push(Action::DeleteMarked);
+                    }
+                    if widgets::ghost_button(ui, "Clear selection").clicked() {
+                        self.marked.clear();
+                    }
+                    if self.cleanup.busy {
+                        ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                    }
+                });
+            },
+        );
+    }
+
+    /// The "Export list" button of a page header.
+    fn export_button(ui: &mut Ui, shown: usize) -> bool {
+        widgets::ghost_button_enabled(ui, &Icon::EXPORT.with("Export list"), shown > 0)
+            .on_hover_text(format!(
+                "Save the {} shown here as a CSV table",
+                items_text(shown as u64)
+            ))
+            .clicked()
+    }
+
+    /// Asks for a file name and writes the shown entries as CSV.
+    fn export_list(&mut self, ctx: &egui::Context, ids: Vec<NodeId>, name: &'static str) {
+        if self.demo {
+            self.toast("Demo mode: nothing is written to this PC.", false);
+            return;
+        }
+        let (tx, c, shared, utc_offset, generation) = (
+            self.tx.clone(),
+            ctx.clone(),
+            self.tree.clone(),
+            self.utc_offset,
+            self.seen_generation,
+        );
+        std::thread::spawn(move || {
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Export the list")
+                .set_file_name(name)
+                .add_filter("CSV table", &["csv"])
+                .save_file()
+            else {
+                return;
+            };
+            let t = shared.read().unwrap_or_else(|e| e.into_inner());
+            let result = if t.generation() == generation {
+                crate::export::export_list_csv(&t, &ids, utc_offset, &path).map(|n| (path, n))
+            } else {
+                Err("The scan changed while the file was chosen. Export the list again.".into())
+            };
+            drop(t);
+            let _ = tx.send(Msg::Exported(result));
+            c.request_repaint();
+        });
     }
 
     fn report_or_busy(&mut self, ui: &mut Ui, tree: &Tree) -> Option<(Arc<Report>, bool)> {
@@ -662,6 +817,13 @@ impl App {
         let mut mode = self.largest_mode;
         let report = self.ensure_report(ui.ctx(), tree.generation());
         let fresh = report.as_ref().map(|(_, f)| *f).unwrap_or(false);
+        let shown = |mode: usize| {
+            report.as_ref().map(|(r, _)| match mode {
+                0 => &r.largest_files,
+                _ => &r.largest_dirs,
+            })
+        };
+        let mut export = false;
         Self::page_header(
             ui,
             "Largest",
@@ -670,12 +832,17 @@ impl App {
                 if mode == 0 { "files" } else { "folders" }
             ),
             |ui| {
+                export = Self::export_button(ui, shown(mode).map_or(0, |ids| ids.len()));
                 if let Some(i) = widgets::segmented(ui, &["Files", "Folders"], mode) {
                     mode = i;
                 }
                 stale_spinner(ui, fresh);
             },
         );
+        if export {
+            let ids = shown(self.largest_mode).cloned().unwrap_or_default();
+            self.export_list(ui.ctx(), ids, "spaceforge-largest.csv");
+        }
         self.largest_mode = mode;
         self.scope_bar(ui, tree);
         let Some((report, _)) = report.or_else(|| self.report_or_busy(ui, tree)) else {
@@ -700,12 +867,25 @@ impl App {
         let mut mode = self.age_mode;
         let report = self.ensure_report(ui.ctx(), tree.generation());
         let fresh = report.as_ref().map(|(_, f)| *f).unwrap_or(false);
+        let mut export = None;
         Self::page_header(
             ui,
             "Age and size",
             "How old the files are, how big they are, and which were touched first and last.",
-            |ui| stale_spinner(ui, fresh),
+            |ui| {
+                let ids = report.as_ref().map(|(r, _)| match mode {
+                    0 => &r.oldest,
+                    _ => &r.newest,
+                });
+                if Self::export_button(ui, ids.map_or(0, |ids| ids.len())) {
+                    export = ids.cloned();
+                }
+                stale_spinner(ui, fresh);
+            },
         );
+        if let Some(ids) = export {
+            self.export_list(ui.ctx(), ids, "spaceforge-age.csv");
+        }
         self.scope_bar(ui, tree);
         let Some((report, _)) = report.or_else(|| self.report_or_busy(ui, tree)) else {
             return;
@@ -871,15 +1051,19 @@ impl App {
             ),
             None => "Searching…".to_string(),
         };
-        let mut reset = false;
+        let (mut reset, mut export) = (false, false);
         let can_reset = !self.search.is_default();
         let busy = self.search.pending();
         Self::page_header(ui, "Search", &subtitle, |ui| {
             if widgets::ghost_button_enabled(ui, "Clear filters", can_reset).clicked() {
                 reset = true;
             }
+            export = Self::export_button(ui, result.as_ref().map_or(0, |r| r.ids.len()));
             stale_spinner(ui, !busy);
         });
+        if let Some(r) = result.as_ref().filter(|_| export) {
+            self.export_list(ui.ctx(), r.ids.clone(), "spaceforge-search.csv");
+        }
         if reset {
             self.search = SearchState::default();
         }
@@ -1032,5 +1216,39 @@ impl App {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicks_select_one_several_or_a_range() {
+        let ids = [10, 11, 12, 13, 14];
+        let mut m = HashSet::new();
+        let sorted = |m: &HashSet<NodeId>| {
+            let mut v: Vec<_> = m.iter().copied().collect();
+            v.sort();
+            v
+        };
+        // A plain click selects nothing for a batch; Ctrl+click adds to it.
+        mark(&mut m, &ids, None, 11, false, false);
+        assert!(m.is_empty());
+        mark(&mut m, &ids, Some(11), 13, true, false);
+        assert_eq!(sorted(&m), [11, 13]);
+        mark(&mut m, &ids, Some(13), 11, true, false);
+        assert_eq!(sorted(&m), [13]);
+        // Ranges go both ways, and do not depend on a start that is not listed.
+        mark(&mut m, &ids, Some(13), 11, false, true);
+        assert_eq!(sorted(&m), [11, 12, 13]);
+        mark(&mut m, &ids, Some(99), 14, false, true);
+        assert_eq!(sorted(&m), [14]);
+        mark(&mut m, &ids, Some(10), 11, true, true);
+        assert_eq!(sorted(&m), [10, 11, 14]);
+        mark(&mut m, &ids, Some(10), 99, false, true);
+        assert_eq!(sorted(&m), [10, 11, 14]);
+        mark(&mut m, &ids, Some(10), 12, false, false);
+        assert!(m.is_empty());
     }
 }

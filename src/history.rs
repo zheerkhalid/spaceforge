@@ -13,6 +13,22 @@ use std::path::{Path, PathBuf};
 /// The label automatic snapshots carry (shown in the snapshot list).
 pub const LABEL: &str = "Automatic";
 
+/// The label of an automatic snapshot, with the rights the scan had. A scan
+/// as administrator reads more folders, so the two kinds do not compare well.
+fn label(elevated: bool) -> &'static str {
+    if elevated {
+        "Automatic, as administrator"
+    } else {
+        "Automatic, standard rights"
+    }
+}
+
+/// Was the scan behind this label made with other rights than `elevated`?
+/// `false` when the label does not say (snapshots of older versions).
+pub fn other_rights(old_label: &str, elevated: bool) -> bool {
+    old_label == label(!elevated)
+}
+
 /// A scan only pushes the previous one out when that one is at least this
 /// old. Scanning three times in an afternoon must not leave "an hour ago" as
 /// the only thing to compare with.
@@ -91,7 +107,15 @@ pub fn is_automatic(path: &Path) -> bool {
 /// returns the earlier scan to compare it with, if there is one.
 ///
 /// Only the two files that belong to this scanned path are ever replaced.
-pub fn record(tree: &Tree, root: NodeId, dir: &Path, now: i64) -> Result<Option<Baseline>, String> {
+///
+/// `elevated` says whether the scan ran as administrator; the label keeps it.
+pub fn record(
+    tree: &Tree,
+    root: NodeId,
+    dir: &Path,
+    now: i64,
+    elevated: bool,
+) -> Result<Option<Baseline>, String> {
     if !tree.is_live(root) {
         return Err("That scan is no longer in the view.".into());
     }
@@ -99,14 +123,20 @@ pub fn record(tree: &Tree, root: NodeId, dir: &Path, now: i64) -> Result<Option<
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("Could not create the snapshot folder: {e}"))?;
     let (latest, previous) = (latest_path(dir, &root_path), previous_path(dir, &root_path));
-    if let Ok(meta) = snapshot::read_meta(&latest) {
-        if now - meta.created >= MIN_GAP {
-            let _ = std::fs::remove_file(&previous);
-            std::fs::rename(&latest, &previous)
-                .map_err(|e| format!("Could not keep the previous scan: {e}"))?;
+    // The new file is complete before an older one is touched: a full disk
+    // must not cost the scans there are.
+    let fresh = dir.join(file_name(&root_path, "new"));
+    snapshot::save_root(tree, root, &fresh, label(elevated), now)?;
+    let place = || -> std::io::Result<()> {
+        if snapshot::read_meta(&latest).is_ok_and(|m| now - m.created >= MIN_GAP) {
+            std::fs::rename(&latest, &previous)?;
         }
-    }
-    snapshot::save_root(tree, root, &latest, LABEL, now)?;
+        std::fs::rename(&fresh, &latest)
+    };
+    place().map_err(|e| {
+        let _ = std::fs::remove_file(&fresh);
+        format!("Could not replace the previous scan: {e}")
+    })?;
     Ok(snapshot::read_meta(&previous).ok().map(|meta| Baseline {
         path: previous,
         meta,
@@ -173,20 +203,22 @@ mod tests {
         let t0 = 1_800_000_000;
         // First scan ever: nothing to compare with.
         let (a, ra) = scan("D:\\Data", 1000);
-        assert_eq!(record(&a, ra, &dir.0, t0).unwrap(), None);
+        assert_eq!(record(&a, ra, &dir.0, t0, false).unwrap(), None);
         // Again an hour later: the first is too fresh to become "before".
         let (b, rb) = scan("D:\\Data", 2000);
-        assert_eq!(record(&b, rb, &dir.0, t0 + 3600).unwrap(), None);
+        assert_eq!(record(&b, rb, &dir.0, t0 + 3600, false).unwrap(), None);
         // The next day: the scan from an hour in is what we compare with.
         let (c, rc) = scan("D:\\Data", 5000);
-        let base = record(&c, rc, &dir.0, t0 + 86_400).unwrap().unwrap();
+        let base = record(&c, rc, &dir.0, t0 + 86_400, true).unwrap().unwrap();
         assert_eq!(base.meta.created, t0 + 3600);
         assert_eq!(base.meta.size, 2000);
-        assert_eq!(base.meta.label, LABEL);
+        assert!(base.meta.label.starts_with(LABEL));
+        assert!(other_rights(&base.meta.label, true) && !other_rights(&base.meta.label, false));
+        assert!(!other_rights(LABEL, true) && !other_rights(LABEL, false));
         assert_eq!(base.path, previous_path(&dir.0, "D:\\Data"));
         // And a minute later the same one still is.
         let (d, rd) = scan("D:\\Data", 6000);
-        let base = record(&d, rd, &dir.0, t0 + 86_460).unwrap().unwrap();
+        let base = record(&d, rd, &dir.0, t0 + 86_460, true).unwrap().unwrap();
         assert_eq!(base.meta.created, t0 + 3600);
         let latest = snapshot::read_meta(&latest_path(&dir.0, "D:\\Data")).unwrap();
         assert_eq!((latest.created, latest.size), (t0 + 86_460, 6000));
@@ -195,7 +227,7 @@ mod tests {
 
         // Another scanned path has its own pair and no history yet.
         let (e, re) = scan("E:\\", 7);
-        assert_eq!(record(&e, re, &dir.0, t0 + 90_000).unwrap(), None);
+        assert_eq!(record(&e, re, &dir.0, t0 + 90_000, true).unwrap(), None);
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 3);
     }
 
@@ -208,10 +240,10 @@ mod tests {
         let d = t.add_root("D:\\", 0);
         t.add(d, "b.bin", 0, 500, 500, 1);
         t.aggregate();
-        record(&t, d, &dir.0, 1_800_000_000).unwrap();
+        record(&t, d, &dir.0, 1_800_000_000, false).unwrap();
         let (meta, loaded) = snapshot::load(&latest_path(&dir.0, "D:\\")).unwrap();
         assert_eq!(meta.roots, vec!["D:\\".to_string()]);
         assert_eq!(loaded.node(ROOT).size, 500);
-        assert!(record(&t, 9999, &dir.0, 1).is_err());
+        assert!(record(&t, 9999, &dir.0, 1, false).is_err());
     }
 }

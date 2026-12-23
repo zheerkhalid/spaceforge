@@ -9,15 +9,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{
     SHFileOperationW, SHQueryRecycleBinW, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SEE_MASK_INVOKEIDLIST,
-    SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHQUERYRBINFO,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE,
+    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHQUERYRBINFO,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+};
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -180,8 +183,28 @@ pub fn app_dir() -> PathBuf {
 
 /// Paths SpaceForge refuses to delete no matter what: drive roots, the
 /// Windows folder, the program folders and the profile roots.
+///
+/// Also refused: folders that hold one of these, what Windows needs to start,
+/// the core of the Windows folder with everything in it, and other profiles.
 pub fn is_protected_path(path: &str) -> bool {
-    let p = path.trim().trim_end_matches('\\').to_lowercase();
+    let mut p = crate::util::normalize_root(path).to_lowercase();
+    // `\\host\c$\Windows` is somebody's `C:\Windows`.
+    if let Some((_, rest)) = p.strip_prefix("\\\\").and_then(|r| r.split_once('\\')) {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[1] == b'$' && matches!(b.get(2), None | Some(b'\\')) {
+            p = format!("{}:{}", &rest[..1], &rest[2..]);
+        }
+    }
+    if p.split('\\').any(|part| part == "." || part == "..") {
+        return true; // no scan writes paths like that
+    }
+    // Windows ignores dots and spaces at the end of a name.
+    let p: Vec<&str> = p
+        .split('\\')
+        .map(|s| s.trim_end_matches(['.', ' ']))
+        .collect();
+    let p = p.join("\\");
+    let p = p.trim_end_matches('\\');
     if p.len() <= 2 || !p.contains('\\') {
         return true; // "", "c:" and anything that is not a full path
     }
@@ -206,11 +229,148 @@ pub fn is_protected_path(path: &str) -> bool {
     .iter()
     .filter_map(|n| env(n))
     .collect();
+    let within = |folder: &str| {
+        p.strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+    };
     if let Some(root) = env("SystemRoot") {
-        fixed.push(format!("{root}\\system32"));
-        fixed.push(format!("{}\\users", &root[..2.min(root.len())]));
+        if WINDOWS_CORE.iter().any(|n| within(&format!("{root}\\{n}"))) {
+            return true;
+        }
+        let drive = root.get(..2).unwrap_or("c:");
+        if BOOT.iter().any(|n| within(&format!("{drive}\\{n}"))) {
+            return true;
+        }
+        let users = format!("{drive}\\users");
+        if within(&users) && p[users.len()..].matches('\\').count() <= 1 {
+            return true;
+        }
+        fixed.push(users);
     }
-    fixed.contains(&p)
+    if p.as_bytes()[1] == b':' {
+        let Some(top) = p.get(3..) else { return true };
+        let system = |n: &&str| {
+            top.strip_prefix(*n)
+                .is_some_and(|r| r.is_empty() || r.starts_with('\\'))
+        };
+        if ANY_DRIVE.contains(&top) || VOLUME_DATA.iter().any(system) {
+            return true;
+        }
+    }
+    let holds = format!("{p}\\");
+    fixed.iter().any(|f| f == p || f.starts_with(&holds))
+}
+
+/// Folders in the Windows folder that are protected with all they contain.
+const WINDOWS_CORE: [&str; 10] = [
+    "system32",
+    "syswow64",
+    "winsxs",
+    "servicing",
+    "boot",
+    "fonts",
+    "systemapps",
+    "systemresources",
+    "assembly",
+    "microsoft.net",
+];
+/// At the top of the Windows drive: needed to start or repair Windows.
+const BOOT: [&str; 6] = [
+    "boot",
+    "efi",
+    "recovery",
+    "bootmgr",
+    "bootnxt",
+    "documents and settings",
+];
+/// At the top of any drive: files Windows holds open, and the bin itself.
+const ANY_DRIVE: [&str; 4] = [
+    "pagefile.sys",
+    "hiberfil.sys",
+    "swapfile.sys",
+    "$recycle.bin",
+];
+/// At the top of any drive: the file system's own data.
+const VOLUME_DATA: [&str; 12] = [
+    "system volume information",
+    "$extend",
+    "$mft",
+    "$mftmirr",
+    "$logfile",
+    "$volume",
+    "$attrdef",
+    "$bitmap",
+    "$boot",
+    "$badclus",
+    "$secure",
+    "$upcase",
+];
+
+/// [`is_protected_path`], also for the place the path really leads to when a
+/// folder on the way is a junction or a substituted drive.
+fn is_protected(path: &str) -> bool {
+    let long = long_path(path);
+    let p = Path::new(&long);
+    let real = p.parent().zip(p.file_name()).and_then(|(parent, name)| {
+        let parent = std::fs::canonicalize(parent).ok()?;
+        Some(parent.join(name).to_string_lossy().into_owned())
+    });
+    is_protected_path(path) || real.is_some_and(|r| is_protected_path(&r))
+}
+
+/// The serial number of the volume a folder is on.
+pub fn volume_serial(folder: &str) -> Option<u32> {
+    use crate::scan::ffi;
+    let _quiet = ffi::QuietErrors::new();
+    let path = wide(&long_path(folder));
+    let handle = ffi::Handle::open(&path, 0, ffi::FILE_FLAG_BACKUP_SEMANTICS).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(handle.0 as *mut c_void), &mut info) }.ok()?;
+    Some(info.dwVolumeSerialNumber)
+}
+
+/// Does the drive of this path have a Recycle Bin? USB sticks and network
+/// drives have none: Windows would delete the item for good.
+pub fn has_recycle_bin(path: &str) -> bool {
+    use crate::scan::ffi;
+    let b = path.as_bytes();
+    let letter = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    letter && unsafe { ffi::GetDriveTypeW(wide(&format!("{}\\", &path[..2])).as_ptr()) } == 3
+}
+
+/// Our own window, if it is the active one: the owner of what Windows asks.
+fn owner_window() -> HWND {
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut process = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut process));
+        if process == std::process::id() {
+            window
+        } else {
+            HWND::default()
+        }
+    }
+}
+
+/// Names that the Recycle Bin call would read as another name: it drops dots
+/// and spaces at the end, and some names mean a device.
+fn is_awkward(path: &str) -> bool {
+    path.split('\\').any(|part| {
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_lowercase();
+        let numbered = |s: &str| {
+            stem.strip_prefix(s)
+                .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+        };
+        part.ends_with(['.', ' '])
+            || matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+            || numbered("com")
+            || numbered("lpt")
+    })
 }
 
 /// The longest path the Recycle Bin takes (`MAX_PATH`, with its closing NUL).
@@ -227,19 +387,41 @@ fn recycle_refusal(path: &str, code: i32) -> String {
     }
 }
 
-/// Sends a file or folder to the Recycle Bin.
+/// Said when an item cannot be recycled because of where it is.
+pub const NO_BIN: &str =
+    "This drive has no Recycle Bin. Use \"Delete permanently\" for this item instead.";
+
+/// Sends a file or folder to the Recycle Bin. When an item is too large for
+/// the bin, Windows asks before it deletes it for good.
 pub fn recycle(path: &str) -> Result<(), String> {
     guard_write()?;
-    if is_protected_path(path) {
+    if is_protected(path) {
         return Err(format!("\"{path}\" is protected and will not be deleted."));
+    }
+    if path.encode_utf16().count() > RECYCLE_MAX_PATH {
+        return Err(recycle_refusal(path, 0));
+    }
+    if is_awkward(path) {
+        return Err(
+            "The Recycle Bin cannot take an item with this name. Use \"Delete permanently\" instead."
+                .into(),
+        );
+    }
+    if !has_recycle_bin(path) {
+        return Err(NO_BIN.into());
     }
     // SHFileOperation wants a double-NUL-terminated list.
     let mut from = wide(path);
     from.push(0);
     let mut op = SHFILEOPSTRUCTW {
+        hwnd: owner_window(),
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
+        fFlags: (FOF_ALLOWUNDO.0
+            | FOF_NOCONFIRMATION.0
+            | FOF_WANTNUKEWARNING.0
+            | FOF_SILENT.0
+            | FOF_NOERRORUI.0) as u16,
         ..Default::default()
     };
     let code = unsafe { SHFileOperationW(&mut op) };
@@ -280,7 +462,7 @@ pub fn open_recycle_bin() -> Result<(), String> {
 /// removed themselves; their targets are never touched.
 pub fn delete_permanently(path: &str) -> Result<(), String> {
     guard_write()?;
-    if is_protected_path(path) {
+    if is_protected(path) {
         return Err(format!("\"{path}\" is protected and will not be deleted."));
     }
     let long = long_path(path);
@@ -288,9 +470,13 @@ pub fn delete_permanently(path: &str) -> Result<(), String> {
     let meta = p
         .symlink_metadata()
         .map_err(|e| format!("Could not read \"{path}\": {e}"))?;
-    let result = if meta.is_dir() && !meta.file_type().is_symlink() {
-        std::fs::remove_dir_all(p)
-    } else if meta.is_dir() {
+    // `Metadata::is_dir` is false for junctions, hence the attribute.
+    let is_folder = crate::remove::is_folder(&meta);
+    let result = if is_folder && !meta.file_type().is_symlink() {
+        return std::fs::remove_dir_all(p).map_err(|e| {
+            format!("Could not delete all of \"{path}\": {e} Part of it may already be gone.")
+        });
+    } else if is_folder {
         std::fs::remove_dir(p)
     } else {
         std::fs::remove_file(p).or_else(|e| {
@@ -300,7 +486,9 @@ pub fn delete_permanently(path: &str) -> Result<(), String> {
                 #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 std::fs::set_permissions(p, perms)?;
-                std::fs::remove_file(p)
+                std::fs::remove_file(p).inspect_err(|_| {
+                    let _ = std::fs::set_permissions(p, meta.permissions());
+                })
             } else {
                 Err(e)
             }
@@ -326,6 +514,108 @@ mod tests {
         assert!(is_protected_path(&std::env::var("USERPROFILE").unwrap()));
         assert!(!is_protected_path("C:\\Temp\\old.log"));
         assert!(!is_protected_path("\\\\nas\\share\\dir\\file"));
+    }
+
+    #[test]
+    fn protection_covers_what_belongs_to_windows_in_any_spelling() {
+        let root = std::env::var("SystemRoot").unwrap();
+        let drive = &root[..2];
+        for p in [
+            format!("{root}\\System32\\drivers\\disk.sys"),
+            format!("{root}\\WinSxS"),
+            format!("\\\\?\\{root}"),
+            root.replace('\\', "/"),
+            format!("{root}."),
+            format!("{drive}\\Temp\\..\\Windows"),
+            format!("\\\\localhost\\{}$\\Windows", &root[..1]),
+            format!("\\\\localhost\\{}$", &root[..1]),
+            format!("{drive}\\Users"),
+            format!("{drive}\\Users\\Somebody"),
+            format!("{drive}\\Boot\\BCD"),
+            "D:\\pagefile.sys".into(),
+            "E:\\System Volume Information\\x".into(),
+            "E:\\$MFT".into(),
+            "a:é\\x".into(), // not a path, and no reason to crash
+        ] {
+            assert!(is_protected_path(&p), "{p}");
+        }
+        // The folder above a protected one would take it along.
+        let above = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap());
+        assert!(is_protected_path(
+            &above.parent().unwrap().to_string_lossy()
+        ));
+        for p in [
+            format!("{root}\\Temp\\x.tmp"),
+            format!("{root}\\Minidump\\a.dmp"),
+            format!("{root}.old"),
+            format!("{drive}\\Users\\Somebody\\Downloads"),
+            "D:\\Recovery\\photos".into(),
+            "D:\\$MFT-notes".into(),
+            "D:\\Windows".into(),
+        ] {
+            assert!(!is_protected_path(&p), "{p}");
+        }
+    }
+
+    #[test]
+    fn names_the_recycle_bin_would_misread_are_kept_away_from_it() {
+        for p in [
+            "C:\\T\\a.",
+            "C:\\T\\a \\b.txt",
+            "C:\\T\\nul",
+            "C:\\T\\Com1.txt",
+        ] {
+            assert!(is_awkward(p), "{p}");
+        }
+        for p in [
+            "C:\\T\\a.txt",
+            "C:\\T\\.git",
+            "C:\\T\\com10",
+            "C:\\T\\console.log",
+        ] {
+            assert!(!is_awkward(p), "{p}");
+        }
+        assert!(!has_recycle_bin("\\\\nas\\share\\a.txt"));
+        // "a." is the neighbour of "a": only the right one may go.
+        let base = std::env::temp_dir().join(format!("spaceforge-dot-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let plain = base.join("a").to_string_lossy().into_owned();
+        std::fs::write(&plain, b"keep").unwrap();
+        let dotted = format!("{plain}.");
+        std::fs::write(long_path(&dotted), b"go").unwrap();
+        assert!(recycle(&dotted).unwrap_err().contains("Delete permanently"));
+        delete_permanently(&dotted).unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), b"keep");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_folder_with_read_only_files_goes_and_a_failure_says_so() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = std::env::temp_dir().join(format!("spaceforge-ro-{}", std::process::id()));
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("ro.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+        delete_permanently(&sub.to_string_lossy()).unwrap();
+        assert!(!sub.exists());
+        // A file held open without sharing cannot go.
+        std::fs::create_dir_all(&sub).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let said = delete_permanently(&sub.to_string_lossy()).unwrap_err();
+        assert!(said.contains("Could not delete all"), "{said}");
+        assert!(file.exists());
+        drop(held);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

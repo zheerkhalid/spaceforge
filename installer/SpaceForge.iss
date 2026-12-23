@@ -2,7 +2,7 @@
 ; no administrator rights are needed to install or to run.
 
 #ifndef AppVersion
-  #define AppVersion "1.1.1"
+  #define AppVersion "1.2.0"
 #endif
 ; scripts\package.ps1 passes these two when the build output is not in .\target.
 #ifndef ExeFile

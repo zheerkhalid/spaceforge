@@ -1,6 +1,7 @@
 //! User settings, stored as JSON in `%LOCALAPPDATA%\SpaceForge\settings.json`.
 
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,21 +58,60 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        let mut s: Settings = std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        Settings::load_reporting(dir).0
+    }
+
+    /// Like [`Settings::load`]; the text says what was wrong with the file.
+    /// What cannot be used is replaced by defaults, everything else is kept,
+    /// and a copy of the damaged file stays in the folder.
+    pub fn load_reporting(dir: &Path) -> (Settings, Option<String>) {
+        let path = dir.join("settings.json");
+        let (mut s, note) = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
+                Ok(s) => (s, None),
+                Err(_) => {
+                    let _ = std::fs::write(dir.join("settings.damaged.json"), &bytes);
+                    let s = match serde_json::from_slice(&bytes) {
+                        Ok(serde_json::Value::Object(found)) => Settings::salvage(found),
+                        _ => Settings::default(),
+                    };
+                    let note = "The settings file was damaged. What could not be read was reset; \
+                                the old file was kept as settings.damaged.json.";
+                    (s, Some(note.to_string()))
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Settings::default(), None),
+            Err(e) => {
+                let note = format!("The settings could not be read ({e}); defaults are used.");
+                (Settings::default(), Some(note))
+            }
+        };
         s.top_n = s.top_n.clamp(10, 5000);
         s.threads = s.threads.min(64);
         s.recent.truncate(8);
-        s
+        (s, note)
+    }
+
+    /// Takes over every field that is valid on its own.
+    fn salvage(found: serde_json::Map<String, serde_json::Value>) -> Settings {
+        let mut good = Settings::default();
+        for (key, value) in found {
+            let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&good) else {
+                break;
+            };
+            all.insert(key, value);
+            if let Ok(s) = serde_json::from_value(serde_json::Value::Object(all)) {
+                good = s;
+            }
+        }
+        good
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         crate::sys::guard_write()?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("settings.json"), json)
+        crate::util::write_file(&dir.join("settings.json"), |f| f.write_all(json.as_bytes()))
             .map_err(|e| format!("Could not save settings: {e}"))
     }
 
@@ -116,6 +156,19 @@ mod tests {
         assert_eq!(loaded.top_n, 5000);
         std::fs::write(dir.join("settings.json"), "{{{").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
+        // One bad value costs only itself, and the old file is kept.
+        let text = r#"{"theme":"Purple","recycle":false,"recent":["D:\\X"],"top_n":-3}"#;
+        std::fs::write(dir.join("settings.json"), text).unwrap();
+        let (s, note) = Settings::load_reporting(&dir);
+        assert!(!s.recycle && s.recent == ["D:\\X"] && s.top_n == 200);
+        assert_eq!(s.theme, ThemeChoice::Dark);
+        assert!(note.unwrap().contains("damaged"));
+        let kept = std::fs::read_to_string(dir.join("settings.damaged.json")).unwrap();
+        assert_eq!(kept, text);
+        // Saving replaces the file in one step and leaves nothing else behind.
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load_reporting(&dir), (s, None));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

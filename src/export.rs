@@ -362,6 +362,64 @@ fn write_csv(
     Ok(count)
 }
 
+/// The first line of a CSV export of a list (without the byte order mark).
+pub const LIST_CSV_HEADER: &str =
+    "Path,Name,Type,Size (bytes),Size on disk (bytes),Files,Modified,Extension,Owner,Attributes";
+
+/// Writes the given files and folders in the given order (a search result,
+/// say) as CSV. Returns the number of rows.
+pub fn write_list_csv(
+    tree: &Tree,
+    ids: &[NodeId],
+    utc_offset: i64,
+    out: &mut dyn Write,
+) -> io::Result<u64> {
+    use std::fmt::Write as _;
+    let mut out = BufWriter::with_capacity(1 << 16, out);
+    out.write_all(BOM)?;
+    out.write_all(LIST_CSV_HEADER.as_bytes())?;
+    out.write_all(b"\r\n")?;
+    let mut rows = 0;
+    let mut line = String::with_capacity(512);
+    for &id in ids.iter().filter(|&&id| tree.is_live(id)) {
+        let n = tree.node(id);
+        line.clear();
+        csv_text(&mut line, &tree.path(id));
+        line.push(',');
+        csv_text(&mut line, tree.name(id));
+        let _ = write!(
+            line,
+            ",{},{},{},{},{},",
+            type_word(n),
+            n.size,
+            n.alloc,
+            if n.is_dir() { n.files } else { 1 },
+            fmt_datetime(n.mtime, utc_offset),
+        );
+        csv_text(&mut line, tree.ext_name(n.ext));
+        line.push(',');
+        csv_text(&mut line, tree.owner_name(n.owner));
+        line.push(',');
+        csv_text(&mut line, &attribute_words(n).join("; "));
+        line.push_str("\r\n");
+        out.write_all(line.as_bytes())?;
+        rows += 1;
+    }
+    out.flush()?;
+    Ok(rows)
+}
+
+/// Writes a list of files and folders to a CSV file (created or replaced).
+pub fn export_list_csv(
+    tree: &Tree,
+    ids: &[NodeId],
+    utc_offset: i64,
+    path: &Path,
+) -> Result<u64, String> {
+    util::write_file(path, |file| write_list_csv(tree, ids, utc_offset, file))
+        .map_err(|e| format!("Could not write \"{}\": {e}", path.display()))
+}
+
 /// Writes every change of a comparison as CSV (same dialect as the scan
 /// export). Entries are listed folder by folder, largest change first;
 /// folders that merely contain changes but kept their totals are left out.
@@ -422,10 +480,7 @@ pub fn write_diff_csv(diff: &Diff, out: &mut dyn Write) -> io::Result<u64> {
 /// Writes the changes of a comparison to a CSV file (created or replaced).
 pub fn export_diff_csv(diff: &Diff, path: &Path) -> Result<u64, String> {
     let fail = |e: io::Error| format!("Could not write \"{}\": {e}", path.display());
-    let mut file = std::fs::File::create(path).map_err(fail)?;
-    let rows = write_diff_csv(diff, &mut file).map_err(fail)?;
-    file.flush().map_err(fail)?;
-    Ok(rows)
+    util::write_file(path, |file| write_diff_csv(diff, file)).map_err(fail)
 }
 
 // --------------------------------------------------------------------- JSON
@@ -852,10 +907,7 @@ pub fn write(
 /// Writes the export to a file (created or replaced).
 pub fn export(tree: &Tree, root: NodeId, path: &Path, opts: &ExportOptions) -> Result<u64, String> {
     let fail = |e: io::Error| format!("Could not write \"{}\": {e}", path.display());
-    let mut file = std::fs::File::create(path).map_err(fail)?;
-    let count = write(tree, root, &mut file, opts).map_err(fail)?;
-    file.flush().map_err(fail)?;
-    Ok(count)
+    util::write_file(path, |file| write(tree, root, file, opts)).map_err(fail)
 }
 
 #[cfg(test)]
@@ -1457,5 +1509,43 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_list_is_written_in_its_order_without_what_is_gone() {
+        let mut t = Tree::new();
+        let r = t.add_root("D:\\", 0);
+        let a = t.add(r, "=evil, name.txt", 0, 10, 4096, T0);
+        let b = t.add(r, "sub", flags::DIR, 0, 0, T0);
+        let gone = t.add(r, "gone.txt", 0, 1, 1, T0);
+        t.add(b, "x.bin", 0, 7, 8, T0);
+        t.aggregate();
+        t.remove(gone);
+        let mut out = Vec::new();
+        assert_eq!(write_list_csv(&t, &[b, gone, a], 0, &mut out).unwrap(), 2);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+        assert_eq!(lines[0], LIST_CSV_HEADER);
+        assert!(lines[1].starts_with("D:\\sub,sub,"), "{}", lines[1]);
+        assert!(lines[1].contains(",7,8,1,"), "{}", lines[1]);
+        assert!(lines[2].contains("name.txt") && lines[2].contains(",10,4096,1,"));
+        assert!(!lines[2].contains(",=evil"), "{}", lines[2]);
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn a_failed_export_leaves_the_old_file_alone() {
+        let dir = std::env::temp_dir().join(format!("spaceforge-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.csv");
+        std::fs::write(&path, "old").unwrap();
+        let full = util::write_file(&path, |f| {
+            f.write_all(b"half")?;
+            Err::<(), _>(io::Error::other("disk full"))
+        });
+        assert!(full.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
